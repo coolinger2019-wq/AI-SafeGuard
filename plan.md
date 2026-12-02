@@ -1,7 +1,7 @@
 # AI-SafeGuard 改进计划（plan.md）
 
 > 生成于 2026-11-19，基于 software-architect 架构评估（全量 10 crates / 约 4.1 万行 Rust /
-> docs 与 CI 全量通读）+ 会话遗留事项。当前版本 v0.9.0（生产 VPS 单节点运行中）。
+> docs 与 CI 全量通读）+ 会话遗留事项。当前版本 v0.9.1（生产 VPS 单节点运行中）。
 > 完成一项就把对应条目打 ✅ 并在 CHANGELOG 留痕；本文件不替代 ROADMAP（能力向），
 > 只承载「接下来要做的改进」。
 
@@ -173,6 +173,17 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   本次 ss 实证复核一致：2375/9200/445/3389/8000 监听进程均为 aisafeguard，
   无真实服务遮蔽。全机常驻进程口径修正：aisafeguard + x-ui（xray 为其子进程）
   + sing-box（hysteria2 个人用）+ cloudflared——后三者为运营者自建代理栈）
+- [x] **生产部署 v0.9.0 / v0.9.1** ✅ 2026-12-02（deploy.sh 8 步全绿 ×2，哈希链
+  273093/273206 完整；v0.9.0 部署暴露孤儿态竞态 → 热启动恢复 → v0.9.1 长窗修复
+  后重部署 12/12 监听零干预；产物验证链：sha256/static-pie/0 NEEDED/ECDSA 验签
+  逐版全过）
+- [x] **VPS 磁盘治理四项** ✅ 2026-12-02（用户授权后执行，回滚备份齐备）：
+  ① x-ui/xray 日志 info→warning + access=none（洪水源头=面板 stats 轮询的
+  dokodemo/dispatcher INFO 行，~95M/天 → 断流；代理端口全部恢复）；
+  ② journald SystemMaxUse=200M 限帽（现 48M）；③ rsyslog logrotate daily+rotate2
+  （旧 weekly 大文件 2 天自然滚出 ~300M）；④ /root 缓存清理 6.4GiB（Rust target/
+  nightly 工具链/Go npm cargo registry，字节级对账吻合）——**df 68%→41%**
+  （误删 journal 事故见 LESSONS 2026-12-02 条）
 
 ## 关闭 / 暂缓
 
