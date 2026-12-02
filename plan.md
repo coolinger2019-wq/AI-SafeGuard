@@ -126,3 +126,49 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - P0/P1 各项：实现 + 单测 + 双平台门禁绿 + CHANGELOG 留痕 = 完成
 - 0.9 主题 A/B：可独立发版（0.9.0 起，theme 版本化）
 - 所有"记录型"条目（P1-8）：写进对应 docs 后即完成，不写代码
+
+
+---
+
+# 2026-12 批次（评审自审 #45-#61 处置，12-02 评估）
+
+> v0.8.4 部署后 AI 自审恢复产出（403 自愈），累计 16 条未决。评估后分组处置：
+> **config 批处理 7 项**（VPS 热更/重启）+ **musl 落地 1 项**（0.9-B 实施）+
+> **关闭注明 4 项**（已覆盖/默认设计/保留现状）+ **阻塞 1 项**（#46 等 webhook）+
+> **暂缓 2 项**（#57 风险偏好、#53 code 进 ROADMAP）。
+
+## 本轮执行
+
+- [ ] **config 批处理**（subagent 1，VPS API 热更；fed 需重启）：
+  #48 `detect.l7.ja4=true`；#49 `fed.enabled=false`（收口 7421 半开暴露，**重启生效**）；
+  #50-config `ai.fp_ignore_min_severity="low"`（激活 14 天抑制窗口，解 pending=48 积压）；
+  #55 intel 加 abuse.ch SSLBL 源（sslipblacklist.txt 纯 IP 格式，high/auto_block）+ interval 3600；
+  #59 `detect.ttl_secs` 7200→86400（7200 观察窗口关闭：1:1 往复未收敛，AI 12-02 复核数据 add=426/remove=387）；
+  #60 `exposure.auto_scan_secs=21600`（开启暴露面盘点）；
+  #56-config `event_retention_days` 365→180（磁盘 78% 防御性收缩；startup 归档 JSONL 哈希链可自验）
+- [ ] **musl 正式落地**（subagent 2，0.9-B 实施）：build.yml Linux job 切
+  `x86_64-unknown-linux-musl` 静态构建（musl-tools + target + --target；
+  spike 已验证一次通过/体积持平/静态 PIE）；产物校验步骤（ldd 无 NEEDED）；
+  下次 tag 构建即验证
+- [ ] **#61 核实**：蜜罐端口（2375/9200/445/3389/8000）无真实服务遮蔽
+  ——预检已知全机仅 xray/cloudflared/aisafeguard，顺手复核即关闭
+
+## 关闭 / 暂缓
+
+- [x] **#47 关闭**：蜜罐命中闭环已由 F802（repeat 聚合）+ F809（slow_scan）覆盖，
+  证据数据为 0.8.3 前旧口径
+- [x] **#54 关闭**：auto_apply 豁免 58.209.211.132 是运营者家出口（故意豁免），
+  单操作员场景 P3 保留现状
+- [x] **#58 关闭**：capture.enforce=false 是默认设计（抓包≠执法），driver_sha256
+  为 Windows 侧概念（Linux AF_PACKET 无驱动哈希）
+- [x] **#52 关闭**：driver_sha256 同上 N/A；skb→native 与 enforce 暂缓（ops 观察）
+- [ ] **#57 暂缓**：min_honey_payload 降 1 会放宽自动封门槛——等 #50 抑制窗口生效、
+  pending 积压消化后再议
+- [ ] **#46 阻塞**：等用户提供 webhook/IM 地址（给到即配+发测试告警验证）
+
+## ROADMAP（后续迭代）
+
+- **#53 凭据情报能力**（code，P3）：1525 次凭据观测的熵/复用/来源画像 →
+  高频弱口令源升级封禁候选；与 #47 凭据喷洒检测联动
+- **musl 后续**：gui gate 重评估（P2-10 结论：与 musl 正交，musl 后 headless 再瘦一圈）
+
