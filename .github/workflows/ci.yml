@@ -19,6 +19,22 @@ jobs:
       - name: 单元测试
         run: cargo test --workspace
 
+  test-headless:
+    # P2-10：Linux musl 产物是 headless 构建（--no-default-features，不带 GUI
+    # 依赖）。headless 变体是新增覆盖面：单独跑单测防止 feature gate 腐烂
+    # （gui 之外误引用 eframe/egui 或 gui 代码会在这里被拦下）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 单元测试（headless 变体）
+        run: cargo test --workspace --no-default-features
+      # 单测只保证可编译，不保证 lint：not(gui) 路径新代码的 clippy 回归
+      # 在这里 -D warnings 拦下（双变体本地已实证干净，审查 2026-12-02）
+      - name: clippy（headless 变体）
+        run: cargo clippy --workspace --no-default-features --all-targets -- -D warnings
+
   lint:
     runs-on: ubuntu-latest
     steps:

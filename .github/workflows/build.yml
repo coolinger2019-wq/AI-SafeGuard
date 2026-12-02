@@ -53,8 +53,10 @@ jobs:
         with:
           tool: cargo-auditable
 
-      - name: 编译 release 主程序（显式 +stable：nightly 只给 eBPF 用；musl 静态目标）
-        run: cargo +stable auditable build --release --bin aisafeguard --target x86_64-unknown-linux-musl
+      # P2-10 平台-形态绑定：Linux musl 产物 headless（--no-default-features
+      # 不编 GUI，eframe/egui 全家不参与服务器构建）；Windows 产物保持 gui（default）
+      - name: 编译 release 主程序（显式 +stable：nightly 只给 eBPF 用；musl 静态目标；headless 变体）
+        run: cargo +stable auditable build --release --no-default-features --bin aisafeguard --target x86_64-unknown-linux-musl
 
       # 产物先收进扁平 dist/：upload-artifact 会保留相对仓库根的路径层级，
       # 混层的话 release job 的文件名对不上（v0.8.0 首次双平台发布漏过 .o）

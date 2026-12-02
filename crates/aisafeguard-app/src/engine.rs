@@ -3090,6 +3090,9 @@ fn analysis_failed(eng: &EngineHandle, model: &str, msg: &str) {
 }
 
 /// 内嵌控制台：引擎与 GUI 同进程（管理员运行或无服务回退）。
+// 唯一调用点在 main.rs 的 embedded_console（gui feature 内），headless 构建
+// 免报 dead_code
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub struct EmbeddedConsole(pub Arc<EngineHandle>);
 
 impl Console for EmbeddedConsole {

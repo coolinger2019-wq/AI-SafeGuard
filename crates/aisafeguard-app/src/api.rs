@@ -91,12 +91,8 @@ pub async fn serve(engine: Arc<EngineHandle>) {
 
     // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 分段长窗重试
     // （重启太快时 API 旧连接同样会触 TIME_WAIT/孤儿态竞态）；错误信息保持原语义
-    match bind_tcp_listener_retried(
-        SocketAddr::from(([127, 0, 0, 1], port)),
-        None,
-        "管理 API",
-    )
-    .await
+    match bind_tcp_listener_retried(SocketAddr::from(([127, 0, 0, 1], port)), None, "管理 API")
+        .await
     {
         Ok(listener) => {
             tracing::info!("API 已监听 127.0.0.1:{port}");

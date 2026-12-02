@@ -1,5 +1,8 @@
 mod api;
 mod backup;
+// Console trait / LiveEvent 是 GUI↔引擎的契约，headless 构建里实现仍在
+// （remote.rs / EmbeddedConsole）但无调用方，免报 dead_code
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod console;
 mod corroboration;
 mod engine;
@@ -7,6 +10,8 @@ mod explain;
 mod fed;
 mod fedproto;
 mod forward;
+// 桌面 GUI（eframe/egui）：P2-10 平台-形态绑定，headless 构建不编译
+#[cfg(feature = "gui")]
 mod gui;
 mod review;
 #[cfg(windows)]
@@ -85,6 +90,9 @@ WantedBy=multi-user.target
         anyhow::bail!("systemctl 启用失败，请检查 systemd 日志")
     }
 }
+// 本体保留（service.rs 经 remote::service_data_dir 引用）；headless 构建里
+// RemoteConsole/probe_service 随 gui 分支一起失去调用点，免报 dead_code
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod remote;
 
 /// P0-3 发布签名（ECDSA P-256）：`gen-signing-key` / `sign-manifest` /
@@ -331,6 +339,8 @@ use aisafeguard_core::event::{EventBus, SecurityEvent};
 #[cfg(windows)]
 use aisafeguard_core::secrets;
 use aisafeguard_store::{CredentialStore, Store};
+// Console 动态分发只在 GUI 形态用到（内嵌/远程控制台都只喂给 gui::run）
+#[cfg(feature = "gui")]
 use console::Console;
 use engine::EngineHandle;
 
@@ -338,6 +348,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> anyhow::Result<()> {
     let mut headless = false;
+    // 提权重启的子进程标记是 GUI 形态的链路（UAC → try_relaunch_elevated），
+    // headless 构建随之 cfg 掉（--uac-child 参数照常吞掉）
+    #[cfg(feature = "gui")]
     let mut uac_child = false;
     let mut service_mode = false;
     let mut print_token = false;
@@ -346,7 +359,8 @@ fn main() -> anyhow::Result<()> {
     let mut command: Option<(String, Option<String>)> = None;
     let mut fed_sans: Vec<String> = Vec::new();
     let mut audit_format = String::from("json");
-    // F740：GUI 远程控制台——连接任意节点的 API（配合 SSH 端口转发）
+    // F740：GUI 远程控制台——连接任意节点的 API（配合 SSH 端口转发）。
+    // 仅 GUI 形态使用；headless 构建照常解析，在引擎形态判定处统一拒绝并说明
     let mut remote_url: Option<String> = None;
     let mut remote_token: Option<String> = None;
     let mut remote_token_file: Option<PathBuf> = None;
@@ -360,8 +374,14 @@ fn main() -> anyhow::Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--headless" => headless = true,
-            // 提权重启后的子进程标记：跳过再次提权（防循环）
-            "--uac-child" => uac_child = true,
+            // 提权重启后的子进程标记：跳过再次提权（防循环）。headless 构建
+            // 无 GUI 无提权链路，标记吞掉即可
+            "--uac-child" => {
+                #[cfg(feature = "gui")]
+                {
+                    uac_child = true;
+                }
+            }
             "--service" => service_mode = true,
             "--print-token" => print_token = true,
             "--version" => {
@@ -970,48 +990,72 @@ fn main() -> anyhow::Result<()> {
         bundle.engine.honeypot.stop();
         Ok(())
     } else {
-        // GUI：显式 --remote → 连任意节点 API（SSH 隧道场景，最高优先）；
-        // 已提权 → 内嵌引擎；未提权 → 优先连接提权服务；
-        // 无服务 → 自动弹 UAC 请求管理员权限（拒绝则未提权内嵌回退，防火墙功能受限）
-        let console: Arc<dyn Console> = if let Some(url) = remote_url.clone() {
-            let token = match (remote_token.clone(), remote_token_file.clone()) {
-                (Some(t), _) => t,
-                (None, Some(f)) => std::fs::read_to_string(&f)
-                    .map(|s| s.trim().to_string())
-                    .map_err(|e| anyhow::anyhow!("读取 {} 失败: {e}", f.display()))?,
-                (None, None) => {
-                    anyhow::bail!(
-                        "--remote 需要 --token <值> 或 --token-file <路径> 提供节点 token"
-                    )
-                }
-            };
-            let rc = remote::RemoteConsole::with_base(url.clone(), token);
-            rc.status()
-                .map_err(|e| anyhow::anyhow!("远程节点 {url} 不可达: {e}"))?;
-            println!("远程控制台模式：{url}");
-            Arc::new(rc)
-        } else if aisafeguard_firewall::create_backend().is_elevated() {
-            let (cfg, cfg_path) = resolve_cfg(cfg_path, data_dir)?;
-            println!("内嵌引擎模式（管理员）");
-            embedded_console(cfg, cfg_path)?
-        } else if let Some(rc) = remote::probe_service() {
-            println!("远程控制台模式：已连接 AI-SafeGuard 服务");
-            Arc::new(rc)
-        } else {
-            #[cfg(windows)]
-            if !uac_child && try_relaunch_elevated() {
-                // UAC 已同意、提权实例已拉起：本进程退出
-                return Ok(());
-            }
-            if uac_child {
-                println!("提权未成功，以普通权限继续（防火墙功能受限）");
+        #[cfg(feature = "gui")]
+        {
+            // GUI：显式 --remote → 连任意节点 API（SSH 隧道场景，最高优先）；
+            // 已提权 → 内嵌引擎；未提权 → 优先连接提权服务；
+            // 无服务 → 自动弹 UAC 请求管理员权限（拒绝则未提权内嵌回退，防火墙功能受限）
+            let console: Arc<dyn Console> = if let Some(url) = remote_url.clone() {
+                let token = match (remote_token.clone(), remote_token_file.clone()) {
+                    (Some(t), _) => t,
+                    (None, Some(f)) => std::fs::read_to_string(&f)
+                        .map(|s| s.trim().to_string())
+                        .map_err(|e| anyhow::anyhow!("读取 {} 失败: {e}", f.display()))?,
+                    (None, None) => {
+                        anyhow::bail!(
+                            "--remote 需要 --token <值> 或 --token-file <路径> 提供节点 token"
+                        )
+                    }
+                };
+                let rc = remote::RemoteConsole::with_base(url.clone(), token);
+                rc.status()
+                    .map_err(|e| anyhow::anyhow!("远程节点 {url} 不可达: {e}"))?;
+                println!("远程控制台模式：{url}");
+                Arc::new(rc)
+            } else if aisafeguard_firewall::create_backend().is_elevated() {
+                let (cfg, cfg_path) = resolve_cfg(cfg_path, data_dir)?;
+                println!("内嵌引擎模式（管理员）");
+                embedded_console(cfg, cfg_path)?
+            } else if let Some(rc) = remote::probe_service() {
+                println!("远程控制台模式：已连接 AI-SafeGuard 服务");
+                Arc::new(rc)
             } else {
-                println!("未检测到提权服务，回退内嵌模式（防火墙功能需管理员）");
+                #[cfg(windows)]
+                if !uac_child && try_relaunch_elevated() {
+                    // UAC 已同意、提权实例已拉起：本进程退出
+                    return Ok(());
+                }
+                if uac_child {
+                    println!("提权未成功，以普通权限继续（防火墙功能受限）");
+                } else {
+                    println!("未检测到提权服务，回退内嵌模式（防火墙功能需管理员）");
+                }
+                let (cfg, cfg_path) = resolve_cfg(cfg_path, data_dir)?;
+                embedded_console(cfg, cfg_path)?
+            };
+            gui::run(console)
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            // P2-10 平台-形态绑定：headless 构建（Linux musl 产物）未编译桌面
+            // GUI——裸跑没有窗口可开，--remote 远程控制台是桌面 GUI 的连接模式，
+            // 同样没有承载面。打印用法后退出（exit 2 = 用法错误），不静默。
+            if remote_url.is_some() || remote_token.is_some() || remote_token_file.is_some() {
+                eprintln!(
+                    "--remote/--token/--token-file 在本产物不可用：headless 构建未编译桌面 GUI，远程控制台依赖 GUI 承载"
+                );
             }
-            let (cfg, cfg_path) = resolve_cfg(cfg_path, data_dir)?;
-            embedded_console(cfg, cfg_path)?
-        };
-        gui::run(console)
+            eprintln!("本产物为 headless 构建（未编译桌面 GUI），桌面窗口模式不可用。");
+            eprintln!("用法：");
+            eprintln!("  aisafeguard --headless               前台运行引擎（Ctrl+C 退出）");
+            eprintln!(
+                "  aisafeguard service install-systemd  注册 systemd 服务开机自启（Linux，需 root）"
+            );
+            eprintln!(
+                "  管理界面：引擎运行后浏览器打开 Web 控制台 http://127.0.0.1:<api.port>/（端口 = 配置 [api].port，默认 7420）"
+            );
+            std::process::exit(2)
+        }
     }
 }
 
@@ -1019,7 +1063,7 @@ fn main() -> anyhow::Result<()> {
 /// -Verb RunAs 触发系统提权对话框；std CommandExt::creation_flags 是安全 API，
 /// 不破 forbid(unsafe_code)。返回 true = 提权实例已拉起（调用方应退出本进程）；
 /// false = 用户拒绝 UAC 或 PowerShell 不可用（调用方按未提权继续）。
-#[cfg(windows)]
+#[cfg(all(windows, feature = "gui"))] // 仅 GUI 形态走 UAC 提权链
 fn try_relaunch_elevated() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1061,6 +1105,7 @@ fn try_relaunch_elevated() -> bool {
 /// 随之 drop，任务全部被中止，引擎只剩同步读（GUI 显示的「监听中」来自配置快照，
 /// 是假象；0.2 服务化引入 bundle 起的静默僵尸）。GUI 进程生命周期 = runtime
 /// 生命周期，泄漏先例同 init_tracing 的 guard（std::mem::forget）。
+#[cfg(feature = "gui")] // 仅被 GUI 形态的 else 分支调用
 fn embedded_console(cfg: AppConfig, cfg_path: PathBuf) -> anyhow::Result<Arc<dyn Console>> {
     let bundle = assemble_engine(cfg, cfg_path)?;
     std::mem::forget(bundle.rt);
