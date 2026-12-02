@@ -89,8 +89,8 @@ pub async fn serve(engine: Arc<EngineHandle>) {
         .merge(api)
         .with_state(state);
 
-    // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 短退避重试
-    // （重启太快时 API 旧连接同样会触 TIME_WAIT 竞态）；错误信息保持原语义
+    // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 分段长窗重试
+    // （重启太快时 API 旧连接同样会触 TIME_WAIT/孤儿态竞态）；错误信息保持原语义
     match bind_tcp_listener_retried(
         SocketAddr::from(([127, 0, 0, 1], port)),
         None,

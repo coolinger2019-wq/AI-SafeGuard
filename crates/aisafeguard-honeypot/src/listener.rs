@@ -322,9 +322,12 @@ async fn spawn_guarded_listener(
 ///
 /// desired=true → bind 并服务；翻 false → 摘下监听（释放端口）后**驻留等待**
 /// （不杀任务：热停→热启由同一任务重绑，无端口竞态窗口）；bind 失败 → AddrInUse
-/// 短退避重试 3 次（core::net 统一，2026-12-02 VPS 3389 事故），仍失败则留错误
-/// 事件后退出任务（热启动重拉重试，不做死循环重试）。全局 shutdown 任何状态立即退出
-/// （重试窗口内最多滞后 ~1.5s；stop() 不 join 任务，drop runtime 即收尾，无实际影响）。
+/// 分段长窗重试（快 3×500ms + 慢 5s 至总窗 ~120s，core::net 统一；2026-12-02
+/// VPS 3389 两次事故——TIME_WAIT 与孤儿态连接，机理见 core::net 模块头），
+/// 总窗耗尽仍失败则留错误事件后退出任务（热启动重拉重试，不做死循环重试）。
+/// 全局 shutdown 任何状态立即退出——但 bind 重试循环不轮询 shutdown，重试期间
+/// 信号最多滞后 ~120s：stop() 不 join 任务、drop runtime 即收尾，且重试期间
+/// 不占端口与并发预算，无实际影响。
 /// 每源连接事件限流（审计 run-1 D2）：连接 flood 把每个 accept 都灌成一条
 /// 落库事件（含零字节端口探测会话），无上限即拿磁盘当攻击面。同源每分钟
 /// 最多 CONN_EVENT_RATE 条常规事件；会话仿真与应答不受影响。
@@ -383,14 +386,14 @@ async fn run_listener(
         }
         // 先试双栈（显式 v6only=false；Windows 默认 v6only=1 必须显式关，否则
         // v4 蜜罐面消失）；无 v6 栈/被禁用 → 回退纯 v4。SO_REUSEADDR（Unix 下
-        // 解 TIME_WAIT 重启竞态）与 AddrInUse 短退避重试统一在 core::net 做
-        // （2026-12-02 VPS 3389 事故）
+        // 解 TIME_WAIT 重启竞态）与 AddrInUse 分段长窗重试统一在 core::net 做
+        // （2026-12-02 VPS 3389 两次事故）
         let bind_ctx = format!("蜜罐 [{}]", l.name);
         let listener = match bind_tcp_listener_retried(addr_dual, Some(false), &bind_ctx).await {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                // 重试耗尽仍 AddrInUse：端口确被其他进程占用（SO_REUSEADDR 已解
-                // TIME_WAIT 竞态，不再误报），保留原提示语义
+                // 总窗 ~120s 耗尽仍 AddrInUse：端口确被其他进程占用（TIME_WAIT
+                // 已被 SO_REUSEADDR 解、孤儿态已在窗口内排空，不再误报），保留原提示语义
                 running.store(false, Ordering::Relaxed);
                 bus.publish(SecurityEvent::engine(
                     "error",
@@ -401,6 +404,9 @@ async fn run_listener(
                 ));
                 return; // 退出任务：热启动会重拉重试
             }
+            // 复合最坏：双栈非 AddrInUse 失败后回退 v4，若 v4 又撞 AddrInUse，
+            // v4 自带独立 ~120s 窗（两段相加最坏 ~240s）——真实冲突下这是正确
+            // 行为（窗口在等排空），仅在此备注复合效应（审查 2026-12-02）
             Err(_) => match bind_tcp_listener_retried(addr_v4, None, &bind_ctx).await {
                 Ok(v) => {
                     tracing::info!("蜜罐 [{}] 双栈绑定不可用，回退纯 IPv4 监听", l.name);

@@ -1947,7 +1947,7 @@ pub async fn serve_coordinator(engine: Arc<EngineHandle>) -> Result<(), String> 
         .listen_addr
         .parse()
         .map_err(|_| format!("listen_addr 非法: {}", cfg.listen_addr))?;
-    // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 短退避重试；
+    // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 分段长窗重试；
     // 错误信息保持原语义
     let listener = bind_tcp_listener_retried(addr, None, "组织协同 mTLS 面")
         .await
