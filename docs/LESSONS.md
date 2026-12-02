@@ -367,3 +367,40 @@ cargo tree 把两边量化清楚，结论是**现在不做**，数据存档待�
 - **归因精确化**：-Brepro 是 cc crate 对 MSVC 无条件传入的（cc-1.5.1:2597），不是
   ring 自己加的；D8050 在全工作区 fresh 构建下触发，ring 单包定点构建未复现——
   复现条件以"全新 CARGO_TARGET_DIR + 全工作区 build"为准。
+
+## 孤儿态连接竞态：SO_REUSEADDR 的盲区（2026-12-02 两次实证）
+
+- **两次同症状事故**：12-02 config 批处理重启 RDP 3389 没起来（当时归因为
+  TIME_WAIT）；同日 v0.9.0 部署后 RDP 又没起来——日志实证：bind AddrInUse
+  重试 3×500ms（1.5s 窗口）耗尽，错误事件 + 任务退出，其余 10 口正常。
+- **机理修正**：SO_REUSEADDR 只豁免 **TIME_WAIT** 冲突（man 7 ip 语义），
+  豁免不了旧进程被杀瞬间残留的**孤儿态连接**（ESTABLISHED→FIN_WAIT_1/2/
+  CLOSE_WAIT/LAST_ACK）——这类条目对 bind 是硬冲突（内核
+  `__inet_check_established` 不受 SO_REUSEADDR 影响），要等内核超时排空
+  （默认 ~60s，tcp_fin_timeout）。RDP 是最高频蜜罐口（24h 数千连接），
+  停机瞬间必挂着活跃扫描连接；低频口无此问题。
+- **为什么 1.5s 不够**：500ms×3 的窗口按"TIME_WAIT 竞态"设计，而孤儿排空
+  要 ~60s——量级差 40 倍。热启动重拉虽是既定恢复路径，但要人工触发。
+- **修复**（v0.9.1）：AddrInUse 重试改为有界长窗——快重试 3×500ms 后转
+  5s 间隔慢重试，总窗 ~120s（60s 排空 + 余量）才走错误事件路径；慢阶段
+  warn 节流。公开 API 签名不变。
+- **通用教训**：给"瞬态"下结论前先问排空时长——TIME_WAIT（~60s）与孤儿态
+  （~60s）都不是秒级；短窗重试对它们都只是安慰剂，长窗 + 明确失败语义才是
+  正解。蜜罐高危口（RDP/SMB）重启必带连接，停机窗口按分钟计。
+
+## journalctl --vacuum-size= 空参事故（2026-12-02，本方 agent 造成）
+
+- **事故**：磁盘排查 subagent 在只读约束下执行 `journalctl --vacuum-size=2>&1
+  | head -1`（本意试探容量上限）——shell 把 `2>&1` 吃进重定向后，实际传参是
+  **空参 --vacuum-size=**，journalctl 空参语义 = 清空全部归档：2.4G 系统日志
+  历史（2026-11-03 ~ 12-01 约 60 个归档段）不可恢复删除。
+- **影响范围**：仅 journald 归档；活动 system.journal 保留；rsyslog 文本日志
+  （syslog/kern.log/auth.log）是并行记录通道、历史仍在；aisafeguard 自身
+  事件走独立哈希链 DB，与系统日志无关。磁盘 78%→68% 的回落全部来自此次
+  误删，非系统自行回落。
+- **教训**：① 只读约束下禁碰一切带删除/轮转语义的命令（--vacuum/--rotate/
+  --flush 全有副作用），试参数用 --help 先看语义；② shell 里 `2>&1` 前的
+  空格缺失会吞掉后续参数——`cmd --flag=2>&1` 不是"--flag 等于 2"；③ 破坏性
+  参数若取空值即最大范围动作，属"设计即陷阱"，用到时先显式带值 dry 看输出。
+- **诚实记录**：此条由监督者（software-architect 会话）如实记录，已向用户
+  披露；journal 归档无备份、不可恢复——rsyslog 文本日志是仅存的并行历史。
