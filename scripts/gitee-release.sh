@@ -56,6 +56,11 @@ mkdir -p "$CACHE"
 verified() { # <文件名>：本地缓存是否已可用（payload 由其 .sha256 校验）
     local f="$1" p
     case "$f" in
+        *.sig)
+            # .sig 文件自身即校验载体（ECDSA 签名 hex，本地无私钥验不了）——
+            # 存在即视为可用；损坏会在客户端验签时 fail-closed 兜底
+            [ -s "$CACHE/$f" ]
+            ;;
         *.sha256)
             # sha 文件自身：它校验的 payload 通过即说明 sha 文件可信
             p="${f%.sha256}"
