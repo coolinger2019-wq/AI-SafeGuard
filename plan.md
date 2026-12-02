@@ -154,8 +154,11 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   已提交 04c4a1e；独立审查 PASS：YAML/步序/eBPF 双重隔离/签名链兼容/缓存交互七项核查，
   无阻塞；审查修复=readelf -h 前置守门堵 fail-open 边角）：build.yml Linux job 切
   `x86_64-unknown-linux-musl` 静态构建（musl-tools + target + --target；
-  spike 已验证一次通过/体积持平/静态 PIE）；产物校验步骤（ldd 无 NEEDED）；
-  下次 tag 构建即验证（遗留：auditable×musl 组合 CI 实跑顺带确认；CHANGELOG 下版留痕）
+  spike 已验证一次通过/体积持平/静态 PIE）；产物校验步骤（ldd 无 NEEDED）。
+  **CI 实跑闭环完成（v0.9.0，run 46888563475 三 job 全绿）**：发布产物 VPS 实测
+  sha256 OK / file static-pie / ldd statically linked / readelf 0 NEEDED /
+  --version 0.9.0 / ECDSA 验签 PASS（静态二进制自验签，ring 在 musl 正常）；
+  auditable×musl 首跑零告警（SBOM 嵌入成功）；CHANGELOG 0.9.0 已留痕
 - [x] **#61 核实** ✅ 2026-12-02（API 状态 12-01 已置 rejected 终态含核实记录；
   本次 ss 实证复核一致：2375/9200/445/3389/8000 监听进程均为 aisafeguard，
   无真实服务遮蔽。全机常驻进程口径修正：aisafeguard + x-ui（xray 为其子进程）
