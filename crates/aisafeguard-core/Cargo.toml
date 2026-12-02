@@ -19,6 +19,10 @@ sysinfo.workspace = true
 base64.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+# TCP 监听统一绑定面（net.rs）：蜜罐/管理 API/组织协同 mTLS 共用；F806 双栈
+# IPV6_V6ONLY 与 SO_REUSEADDR 都需要 socket2（tokio 传递依赖树里已有，仅提升
+# 为直接依赖；原先在 honeypot，随 helper 收敛移到 core）
+socket2.workspace = true
 
 [lints]
 workspace = true

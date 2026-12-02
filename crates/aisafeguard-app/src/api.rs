@@ -1,7 +1,7 @@
 //! 本地 REST API：仅绑定 127.0.0.1 + Bearer token。
 //! 0.1 供脚本/外部工具使用，0.2 的远程控制台与 GUI/服务分离也走这套接口。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
@@ -12,6 +12,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+
+use aisafeguard_core::net::bind_tcp_listener_retried;
 
 use crate::engine::EngineHandle;
 use aisafeguard_firewall::{BlockSpec, Direction, Protocol};
@@ -87,7 +89,15 @@ pub async fn serve(engine: Arc<EngineHandle>) {
         .merge(api)
         .with_state(state);
 
-    match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+    // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 短退避重试
+    // （重启太快时 API 旧连接同样会触 TIME_WAIT 竞态）；错误信息保持原语义
+    match bind_tcp_listener_retried(
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        None,
+        "管理 API",
+    )
+    .await
+    {
         Ok(listener) => {
             tracing::info!("API 已监听 127.0.0.1:{port}");
             if let Err(e) = axum::serve(listener, app).await {

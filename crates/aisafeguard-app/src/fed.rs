@@ -35,6 +35,7 @@ use crate::corroboration::{Dim, Observation, OrgCorroboration};
 use crate::engine::EngineHandle;
 use crate::fedproto::{self, DedupSet, Envelope, InboundLimiter};
 use aisafeguard_core::event::SecurityEvent;
+use aisafeguard_core::net::bind_tcp_listener_retried;
 use aisafeguard_core::now_ts;
 use aisafeguard_store::IntelRow;
 
@@ -1946,7 +1947,9 @@ pub async fn serve_coordinator(engine: Arc<EngineHandle>) -> Result<(), String> 
         .listen_addr
         .parse()
         .map_err(|_| format!("listen_addr 非法: {}", cfg.listen_addr))?;
-    let listener = tokio::net::TcpListener::bind(addr)
+    // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 短退避重试；
+    // 错误信息保持原语义
+    let listener = bind_tcp_listener_retried(addr, None, "组织协同 mTLS 面")
         .await
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {

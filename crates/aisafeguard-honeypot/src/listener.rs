@@ -6,11 +6,12 @@
 
 use aisafeguard_core::config::{FingerprintConfig, HoneypotConfig, ListenerConfig};
 use aisafeguard_core::event::{EventBus, SecurityEvent};
+use aisafeguard_core::net::bind_tcp_listener_retried;
 use aisafeguard_core::now_ts;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 
 use crate::canary::CanaryState;
@@ -320,8 +321,10 @@ async fn spawn_guarded_listener(
 /// 服务任务主体：期望状态驱动的服务循环（0.5.12 热启停）。
 ///
 /// desired=true → bind 并服务；翻 false → 摘下监听（释放端口）后**驻留等待**
-/// （不杀任务：热停→热启由同一任务重绑，无端口竞态窗口）；bind 失败 → 留错误
-/// 事件后退出任务（热启动重拉重试，不做死循环重试）。全局 shutdown 任何状态立即退出。
+/// （不杀任务：热停→热启由同一任务重绑，无端口竞态窗口）；bind 失败 → AddrInUse
+/// 短退避重试 3 次（core::net 统一，2026-12-02 VPS 3389 事故），仍失败则留错误
+/// 事件后退出任务（热启动重拉重试，不做死循环重试）。全局 shutdown 任何状态立即退出
+/// （重试窗口内最多滞后 ~1.5s；stop() 不 join 任务，drop runtime 即收尾，无实际影响）。
 /// 每源连接事件限流（审计 run-1 D2）：连接 flood 把每个 accept 都灌成一条
 /// 落库事件（含零字节端口探测会话），无上限即拿磁盘当攻击面。同源每分钟
 /// 最多 CONN_EVENT_RATE 条常规事件；会话仿真与应答不受影响。
@@ -379,24 +382,15 @@ async fn run_listener(
             }
         }
         // 先试双栈（显式 v6only=false；Windows 默认 v6only=1 必须显式关，否则
-        // v4 蜜罐面消失）；无 v6 栈/被禁用 → 回退纯 v4
-        let bind_dual = || -> std::io::Result<TcpListener> {
-            let sock = socket2::Socket::new(
-                socket2::Domain::IPV6,
-                socket2::Type::STREAM,
-                Some(socket2::Protocol::TCP),
-            )?;
-            sock.set_only_v6(false)?; // 双栈：v4-mapped 一并收
-            sock.bind(&addr_dual.into())?;
-            sock.listen(1024)?;
-            let std_l: std::net::TcpListener = sock.into();
-            std_l.set_nonblocking(true)?;
-            TcpListener::from_std(std_l)
-        };
-        let listener = match bind_dual() {
+        // v4 蜜罐面消失）；无 v6 栈/被禁用 → 回退纯 v4。SO_REUSEADDR（Unix 下
+        // 解 TIME_WAIT 重启竞态）与 AddrInUse 短退避重试统一在 core::net 做
+        // （2026-12-02 VPS 3389 事故）
+        let bind_ctx = format!("蜜罐 [{}]", l.name);
+        let listener = match bind_tcp_listener_retried(addr_dual, Some(false), &bind_ctx).await {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                // 端口被占与栈无关，直接走原错误路径
+                // 重试耗尽仍 AddrInUse：端口确被其他进程占用（SO_REUSEADDR 已解
+                // TIME_WAIT 竞态，不再误报），保留原提示语义
                 running.store(false, Ordering::Relaxed);
                 bus.publish(SecurityEvent::engine(
                     "error",
@@ -407,7 +401,7 @@ async fn run_listener(
                 ));
                 return; // 退出任务：热启动会重拉重试
             }
-            Err(_) => match TcpListener::bind(addr_v4).await {
+            Err(_) => match bind_tcp_listener_retried(addr_v4, None, &bind_ctx).await {
                 Ok(v) => {
                     tracing::info!("蜜罐 [{}] 双栈绑定不可用，回退纯 IPv4 监听", l.name);
                     v

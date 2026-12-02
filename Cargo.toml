@@ -62,7 +62,9 @@ hyper-util = { version = "0.1", features = ["service"] }
 time = { version = "0.3", default-features = false, features = ["std"] }
 etherparse = "0.18"
 # F806 蜜罐双栈监听：显式 IPV6_V6ONLY=false（Windows 默认 v6only=1，不显式设
-# 会导致 v4 蜜罐面消失）；tokio 传递依赖树里已有，仅提升为直接依赖
+# 会导致 v4 蜜罐面消失）；core net.rs 统一绑定面（蜜罐/管理 API/fed mTLS 共用，
+# Unix 下 bind 前设 SO_REUSEADDR 解 TIME_WAIT 竞态，2026-12-02 VPS 3389 事故）。
+# tokio 传递依赖树里已有，仅提升为直接依赖（原在 honeypot，随 helper 移到 core）
 socket2 = { version = "0.6", default-features = false }
 # Linux 采样捕获（AF_PACKET 原始套接字，安全 API，仅 Linux 目标编译）。
 # time 特性：rustix 1.1.5 的 net 单独启用时 linux_raw 后端缺 timespec（sockopt 需要）

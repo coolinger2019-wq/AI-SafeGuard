@@ -19,3 +19,11 @@ api-token
 
 # 本地实验/临时工件（数据拷贝与临时脚本），不入库
 .exp-pilot/
+
+# 本机代理工具链工作目录（ZCode/agent 运行时产物），不入库
+/.agents/
+/.claude/
+/.judges-cache/
+/.zcode/skills/
+/agent/
+/skills-lock.json

@@ -179,7 +179,9 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - **#53 凭据情报能力**（code，P3）：1525 次凭据观测的熵/复用/来源画像 →
   高频弱口令源升级封禁候选；与 #47 凭据喷洒检测联动
 - **musl 后续**：gui gate 重评估（P2-10 结论：与 musl 正交，musl 后 headless 再瘦一圈）
-- **listener 绑定健壮性**（code，P2）：RDP/SSH listener 补 SO_REUSEADDR——12-02
-  重启期 3389 触 TIME_WAIT 绑定竞态，服务起来了监听没起来（API 热启动恢复）；
-  绑定失败应重试退避而非静默失败
+- [x] **listener 绑定健壮性** ✅ 2026-12-02（core::net 统一绑定面：蜜罐/管理 API/fed
+  mTLS 三监听面共用；Unix bind 前设 SO_REUSEADDR 解 TIME_WAIT 竞态（man 7 ip 依据），
+  Windows 不设——其语义是可被劫持的强制绑定（MSDN 明文），靠 AddrInUse 重试 3×500ms
+  兜底；错误路径逐臂等价保留（含 Windows 10013 保留端口），workspace 339 测试全绿 +
+  clippy 0 告警，独立审查 PASS；12-02 重启期 3389 触竞态即本项起因）
 
