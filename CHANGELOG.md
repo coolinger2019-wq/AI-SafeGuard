@@ -2,6 +2,35 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.9.2] - 2026-12-02
+
+> 0.9 主题 B 收官件：gui feature gate 落地（P2-10 重评估结论），Linux 产物形态
+> 与实际用途对齐。
+
+### 变更
+
+- **gui feature gate（平台-形态绑定）**：eframe/egui/egui_extras/rfd 四依赖
+  optional 化 + `features.gui`（default，Windows 产物零变化）——**Linux Release
+  产物改为 headless 构建**（`--no-default-features`），不再编入 193 个 GUI 树
+  依赖（wayland/x11/zbus/字体栈等在服务器上是纯死代码）：产物体积
+  40.48MB → ~18-20MB（估），SBOM 依赖清单 −193 包（审计面干净一半），
+  wgpu/naga 等编译大头不再进 musl 构建缓存
+- **headless 裸跑/`--remote` fallback**：headless 构建下无参裸跑打印清晰用法
+  （`--headless` / `service install` / web 控制台地址）exit 2，不再静默或panic；
+  `--remote` 明确提示桌面控制台依赖 GUI
+- **CI 防门腐烂**：新增 test-headless job（`--workspace --no-default-features`
+  单测 + clippy `-D warnings`）——gui 之外误引用 GUI 代码或 not(gui) 路径
+  lint 回归都会被拦
+
+### 升级注意
+
+- **Linux 部署机零影响**：服务器本来就该 headless（README 口径），web 控制台
+  `http://127.0.0.1:<api.port>/` 是 Linux UI，不受影响；升级后 `--version`
+  与监听行为不变
+- **Windows 版零变化**：default 含 gui，桌面 GUI 照常
+- Linux 桌面 GUI（如有用户）改用 web 控制台兜底；egui 桌面形态仅随 Windows
+  产物交付
+
 ## [0.9.1] - 2026-12-02
 
 > v0.9.0 生产部署当天实证的 listener 绑定竞态第二机理修复。
