@@ -1,6 +1,6 @@
 # AI-SafeGuard 路线图
 
-## 0.1（当前版本）——最小端到端闭环 ✅
+## 0.1——最小端到端闭环 ✅
 
 - [x] 模块化 Rust workspace（core / store / firewall / honeypot / ai / app）
 - [x] TCP 蜜罐：ssh / http / telnet / generic 四种监听行为，事件入库 + 实时上屏

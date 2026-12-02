@@ -1,7 +1,7 @@
 # AI-SafeGuard 改进计划（plan.md）
 
 > 生成于 2026-11-19，基于 software-architect 架构评估（全量 10 crates / 约 4.1 万行 Rust /
-> docs 与 CI 全量通读）+ 会话遗留事项。当前版本 v0.8.3（生产 VPS 单节点运行中）。
+> docs 与 CI 全量通读）+ 会话遗留事项。当前版本 v0.9.0（生产 VPS 单节点运行中）。
 > 完成一项就把对应条目打 ✅ 并在 CHANGELOG 留痕；本文件不替代 ROADMAP（能力向），
 > 只承载「接下来要做的改进」。
 

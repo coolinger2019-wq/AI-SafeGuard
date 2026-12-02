@@ -2,6 +2,51 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.9.0] - 2026-12-02
+
+> 0.9 主题 B（musl 静态链接，plan.md 版本化：0.9-B 首个 tag = v0.9.0）正式落地，
+> 叠加 12-02 VPS 重启事故的 listener 绑定健壮性修复。0.9 主题 A（运维收口）已
+> 随 [0.8.4] 发布，本版无重复内容。
+
+### 变更
+
+- **Release Linux 构建切 musl 静态链接（0.9-B）**：build.yml Linux job 改
+  `x86_64-unknown-linux-musl` 目标（musl-tools + rustup target + `--target`，
+  spike 零代码改动一次通过，实测数据见 docs/RELEASE.md musl 节）——产物为
+  **静态 PIE**（`file` static-pie / `ldd` statically linked / `readelf -d`
+  零 NEEDED，ASLR 保留），40.48 MB 与 gnu 产物体积持平（strip + thin LTO
+  两者同开）。runner glibc 漂移那类事故（v0.8.3：runner 漂到 glibc 2.43、
+  24.04 部署机 2.39 起不来）从根上终结：静态二进制不依赖部署机 glibc，
+  构建机 glibc 版本从此与产物无关。ubuntu-24.04 钉版随之从「必要守门」降级
+  为「工具链一致性偏好」（保留以固化 llvm-19/musl-gcc 版本）；静态性 CI 实跑
+  验证以 v0.9.0 tag 构建的发布产物为准
+- **CI fail-closed 静态性验证**：build.yml 新增发布前产物校验步骤——`ldd`
+  报 not a dynamic executable（或 statically linked）或 `readelf -d` 无
+  NEEDED 才通过，musl target 因工具链/依赖变化被静默吞掉、产物回退动态
+  链接即硬失败挡在发布前；前置 `readelf -h` 守门堵「产物缺失/非 ELF 时
+  grep 空输入误判通过」的 fail-open 边角
+
+### 修复
+
+- **listener 绑定健壮性（2026-12-02 VPS 3389 事故）**：config 批处理重启服务
+  太快，RDP 3389 旧连接尚在 TIME_WAIT，`TcpListener::bind` 默认无
+  SO_REUSEADDR → AddrInUse——服务进程起来了但 listener 没起来（防护静默下线，
+  经 API 热启动恢复）。`crates/aisafeguard-core/src/net.rs` 新增统一绑定面
+  （蜜罐/管理 API/fed mTLS 三监听面共用）：Unix 下 bind 前设 SO_REUSEADDR
+  （man 7 ip：TIME_WAIT 期地址不可重绑的标准解）+ AddrInUse 短退避重试
+  3 次 × 500ms（仅对 AddrInUse，其余错误与重试耗尽后原样上抛走既有错误
+  路径）。Windows 不设 SO_REUSEADDR——其语义是「允许强制绑定其他进程正在
+  使用的端口」（可被用于端口劫持），保持 tokio 默认行为，靠重试兜底
+
+### 升级注意
+
+- **对部署机无新要求**：Linux 产物为全静态，不依赖部署机 glibc——这正是
+  本版主题；无需换基线、无需装任何新库
+- 上一版 **0.8.4 可直接平滑升级**：无配置格式变化、无数据库 schema 变化
+- **Windows 版无功能性变化**（不设 SO_REUSEADDR）：蜜罐/管理 API/fed bind
+  内部实现统一；唯一新增行为是 AddrInUse 短退避重试兜底（全平台，bind 失败
+  前最多多等 ~1.5s，TIME_WAIT 竞态下可能从必失败变为成功）
+
 ## [0.8.4] - 2026-11-21
 
 > 0.9 主题（运维收口 + 发布信任链）按 plan.md 提前交付：**发布签名全链上线** +
@@ -138,9 +183,7 @@
   同源下载（避免混源假哈希失败）；校验改用下载件名。新增 `scripts/gitee-release.sh`：
   把 GitHub Release 产物镜像到 Gitee（`GITEE_TOKEN`，幂等，同名附件先删后传）
 
-## [未发布]
-
-### 新增
+### 新增（0.7 周期补录：随 v0.8.0 交付，原文漏记）
 
 - **webhook 请求签名**：`[notify].sign`（默认关）开启后，事件外发附带
   `X-AISafeGuard-Timestamp` + `X-AISafeGuard-Signature: v1=<hex>`
@@ -151,15 +194,11 @@
   完整性，不构成可审计证据（THREAT_MODEL「证据语义」）。已知向量测试由
   python hashlib 独立预计算。净增依赖无（ring::hmac 既有栈）。
 
-### 新增（续）
-
 - **webhook 发送重试**：首发失败进入内存重试队列（退避 10s/30s/60s，最多 3 次重试，
   总窗 ~100s 覆盖接收端重启）；队列有界 100 条、满 = 丢新留旧（与 fed 出站队列同哲学）；
   放弃累计计数 + 周期性日志播报（「本地哈希链为真源」）；通道关闭队列作废，重启清空
   （不落盘——外发是副本）。重试发送时重打新鲜时间戳（不吃旧签名时间戳，避免被接收方
   重放窗拒收）。syslog 通道不重试（UDP 语义）。
-
-### 新增（续二）
 
 - **GUI 远程控制台模式**：`aisafeguard --remote <url> --token <值|文件>` ——连接任意
   节点的 API 呈现完整界面（配合 SSH 端口转发：`ssh -N -L 17420:127.0.0.1:7420 节点`，
@@ -167,15 +206,11 @@
   可用于远程节点；`RemoteConsole::with_base` 泛化（原 probe_service 本机路径复用）。
   用途：多节点运维与实验取数的图形化视图（docs/EXPERIMENT.md §3.5）。
 
-### 新增（续三）
-
 - **GUI 入伙向导**：组织化加入的文件传递式流程（F740）——成员「生成入伙申请」（标准
   PKCS#10 CSR，私钥本机生成永不外传）→ 协调者「处理入伙申请」（CA 签发 + 自动预登记
   指纹 + 批准包）→ 成员「导入批准包」（证书与 [fed] 配置自动写入，热生效入伙无需重启）。
   任何文件均可经任意渠道传递（不含秘密）；导入校验证书与本机申请私钥配对。API：
   `/api/fed/join/request|approve|import`。净增依赖：rfd（egui 生态标准原生文件对话框）。
-
-### 新增（续四）
 
 - **Web 控制台（F790）**：引擎 API 同端口直出的单文件浏览器控制台（`http://127.0.0.1:<api.port>/`，
   SSH 隧道场景即 `http://127.0.0.1:17420/`）——仪表盘（24h 命中/攻击者/引擎状态/蜜罐监听/
@@ -195,8 +230,6 @@
   发布仍是单二进制）。egui `--remote` 模式保留为全功能备选（规则/
   组织面板操作）。
 
-### 新增（续五）
-
 - **MCP 蜜罐（F791）**：仿真「内部运维工具箱」形态的 MCP Server（JSON-RPC 2.0，
   Streamable HTTP 传输 + 兼容旧 SSE 传输）——诱捕针对 AI 基础设施（MCP 端点）的探测与
   agent 工具调用（pilot 公网节点上线 2 天即观测到 `/mcp`、`/api/mcp`、`/sse` 被大众扫描器
@@ -207,7 +240,7 @@
   路径（`/mcp`、`/api/mcp`、`/sse`、`/messages`，无需配置即生效）。多请求连接记
   interaction 逐方法序列。响应内容全部合成，参数 password 类键脱敏复用 redact_secrets。
 
-### 修复
+### 修复（0.7 周期补录：随 v0.8.0 交付，原文漏记）
 
 - **同 IP 叠加封禁被提前拆除（F793，用户实测发现）**：Linux 后端的封禁落在按
   （方向, IP, 粒度）键控的共享元素上（nftables 集合元素 / XDP map 表项），解封任务
@@ -232,7 +265,7 @@
   攻击者仍在活动的被补上（summary 显示「回扫补应用 N 条」）；fed:* 组织建议
   走自身四关管线不在此列。新鲜建议与回扫共用同一套政策判定函数。
 
-### 新增（续六）
+### 新增（0.7 周期补录·续：随 v0.8.0 交付）
 
 - **F794 蜜罐面对标扩展**（对标 awesome-honeypots 全清单，五条筛选标准见
   ROADMAP-0.7）：**P0 四协议**——SMB2 蜜罐（445，NTLMSSP 挑战 + type3 解析捕获

@@ -40,7 +40,7 @@
 ## 日常发布（CI 自动签名）
 
 ```
-git tag v0.8.4 && git push origin v0.8.4
+git tag v0.9.0 && git push origin v0.9.0
 ```
 
 build.yml 的 release job：双平台构建 → 下载产物 → 用 build-linux 产物里的
@@ -71,10 +71,11 @@ aisafeguard verify-manifest aisafeguard-windows-x64.zip.sha256 \
 
 ## musl 静态链接（spike 2026-11-21 → 0.9-B 已落地 2026-12）
 
-**0.9-B 已落地（2026-12）：正式 Release 构建切 musl——下一版（0.9-B 首个 tag，
-按 plan.md 版本化为 v0.9.0）起的 Linux 产物为静态 PIE，CI 实跑尚未发生，最终
-验证 = 下次 tag 构建时确认**（build.yml build-linux 已加 musl-tools + rustup
-target + `--target` 参数，并新增 fail-closed 静态性验证步骤；见下方「结论」）。
+**0.9-B 已落地（2026-12）：正式 Release 构建切 musl——v0.9.0 起的 Linux 产物
+为静态 PIE（首个静态构建版本，tag 随本版打），CI 实跑与静态性验证以 v0.9.0
+发布产物为准（下载产物 `ldd` 核对即可复核）**（build.yml build-linux 已加
+musl-tools + rustup target + `--target` 参数，并新增 fail-closed 静态性验证
+步骤；见下方「结论」）。
 以下为 spike 阶段（2026-11-21）的实测记录。
 
 plan 0.9-B 项。v0.8.3 glibc 前向不兼容事故（LESSONS 2026-11-15：runner 漂到
@@ -140,4 +141,4 @@ ubuntu-24.04 的 runs-on 钉版随之从"必要守门"降级为"工具链一致�
 产物已不依赖构建机 glibc，钉版仍保留以固化 llvm-19（eBPF 重编）/musl-gcc
 版本，不做自动漂移升级。
 
-musl 构建的最终验证 = 下次 tag 构建时 CI 实跑 + 发布产物 ldd 检查。
+musl 构建的最终验证 = v0.9.0 tag 构建的 CI 实跑 + 发布产物 ldd 检查。
