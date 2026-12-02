@@ -143,7 +143,8 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   PASS：15/15 建议状态核实、7421 关闭确认、哈希链 272819/272819 完整）：
   #48 `detect.l7.ja4=true`；#49 `fed.enabled=false`（收口 7421 半开暴露，**重启生效**）；
   #50-config `ai.fp_ignore_min_severity="low"`（激活 14 天抑制窗口，解 pending=48 积压）；
-  #55 intel 加 abuse.ch SSLBL 源（sslipblacklist.txt 纯 IP 格式，high/auto_block）+ interval 3600；
+  #55 intel interval 3600 已落（SSLBL 源**有意跳过**：sslipblacklist.txt 上游
+  2025-01-03 已官方废弃，HTTP 200 但 12 行全注释零 IP，落地即假健康）；
   #59 `detect.ttl_secs` 7200→86400（7200 观察窗口关闭：1:1 往复未收敛，AI 12-02 复核数据 add=426/remove=387）；
   #60 `exposure.auto_scan_secs=21600`（开启暴露面盘点）；
   #56-config `event_retention_days` 365→180（磁盘 78% 防御性收缩；startup 归档 JSONL 哈希链可自验）。
@@ -173,6 +174,10 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - [ ] **#57 暂缓**：min_honey_payload 降 1 会放宽自动封门槛——等 #50 抑制窗口生效、
   pending 积压消化后再议
 - [ ] **#46 阻塞**：等用户提供 webhook/IM 地址（给到即配+发测试告警验证）
+- [ ] **#64 待决策**（情报源扩充，subagent 初筛 12-02）：sslbl 死源勿加；Spamhaus
+  DROP 是 CIDR 网段且需注册许可、feodo 解析器只收单 IP——基本无效；兼容可行的
+  候选 = Tor exit bulk list（纯 IP、活跃维护）或 ET compromised-ips（纯 IP
+  ~3-4 万条，**首启用即 auto_block 大量地址，爆炸半径需用户拍板**）——策略决策留用户
 
 ## ROADMAP（后续迭代）
 
