@@ -11,9 +11,10 @@ permissions:
 
 jobs:
   build-linux:
-    # 固定 24.04：产物动态链接构建机的 glibc，runner 升到 26.04（glibc 2.43）
-    # 会让 24.04 部署机直接起不来（v0.8.3 首次发布事故）。24.04 的 glibc 2.39
-    # 与目标机一致；llvm-19-dev 在 24.04 可直装（0.8.2 即此环境构建）。
+    # 固定 24.04。musl 静态构建落地（0.9-B）后，Linux 产物不再动态链接构建机
+    # 的 glibc，v0.8.3 事故（runner 漂到 glibc 2.43、24.04 部署机 2.39 起不来）
+    # 那类前向兼容问题已消除——钉版从「必要守门」降级为「工具链一致性偏好」，
+    # 仍保留以固化 llvm-19（eBPF 重编）/musl-gcc 版本，升级 = 手动换钉。
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -25,6 +26,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm-19-dev clang-19
+
+      # musl-tools 装在 apt-get update 之后（上一步已刷列表）；musl target 显式
+      # 挂到 stable（主程序用 +stable 编，--toolchain 不依赖当下 default 链）
+      - name: 安装 musl-tools + musl target（主程序静态构建）
+        run: |
+          sudo apt-get install -y musl-tools
+          rustup target add --toolchain stable x86_64-unknown-linux-musl
 
       - name: 安装 nightly + rust-src（eBPF 构建目标）
         uses: dtolnay/rust-toolchain@nightly
@@ -45,18 +53,38 @@ jobs:
         with:
           tool: cargo-auditable
 
-      - name: 编译 release 主程序（显式 +stable：nightly 只给 eBPF 用）
-        run: cargo +stable auditable build --release --bin aisafeguard
+      - name: 编译 release 主程序（显式 +stable：nightly 只给 eBPF 用；musl 静态目标）
+        run: cargo +stable auditable build --release --bin aisafeguard --target x86_64-unknown-linux-musl
 
       # 产物先收进扁平 dist/：upload-artifact 会保留相对仓库根的路径层级，
       # 混层的话 release job 的文件名对不上（v0.8.0 首次双平台发布漏过 .o）
       - name: 汇总产物 + 校验和
         run: |
           mkdir -p dist
-          cp target/release/aisafeguard dist/aisafeguard
+          cp target/x86_64-unknown-linux-musl/release/aisafeguard dist/aisafeguard
           cp crates/aisafeguard-xdp/objects/aisafeguard_xdp.o dist/aisafeguard_xdp.o
           (cd dist && sha256sum aisafeguard > aisafeguard.sha256)
           (cd dist && sha256sum aisafeguard_xdp.o > aisafeguard_xdp.o.sha256)
+
+      # fail-closed：正式发布产物必须全静态。ldd 报 "not a dynamic executable"
+      # （或 "statically linked"，spike 实测输出）或 readelf -d 无 NEEDED 才通过；
+      # 若 musl target 因工具链/依赖变化被静默吞掉、产物回退动态链接，此步硬
+      # 失败挡在发布前，不重演 v0.8.3 glibc 前向不兼容事故。
+      - name: 验证静态链接（动态产物 fail-closed）
+        run: |
+          out=$(ldd dist/aisafeguard 2>&1 || true)
+          echo "$out"
+          # 前置守门：产物缺失/损坏/非 ELF 时 readelf 自身报错，后面的 grep 空
+          # 输入同样返回"无 NEEDED"，不守门即 fail-open 边角（评审 2026-12）
+          readelf -h dist/aisafeguard >/dev/null || { echo '::error::readelf 无法解析 dist/aisafeguard（缺失或非 ELF）'; exit 1; }
+          if echo "$out" | grep -Eq 'not a dynamic executable|statically linked'; then
+            echo '静态性验证通过：ldd 确认非动态可执行'
+          elif ! readelf -d dist/aisafeguard | grep -q NEEDED; then
+            echo '静态性验证通过：readelf -d 无 NEEDED 条目'
+          else
+            echo '::error::dist/aisafeguard 是动态链接，musl 静态构建验证失败'
+            exit 1
+          fi
 
       - name: 上传构建产物（每次 push 保留 90 天）
         uses: actions/upload-artifact@v7

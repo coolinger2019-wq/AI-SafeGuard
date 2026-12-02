@@ -69,7 +69,13 @@ aisafeguard verify-manifest aisafeguard-windows-x64.zip.sha256 \
 
 `verify-manifest` 退出码 0 = 通过；非 0 = 清单或签名被替换，请勿使用该发布物。
 
-## musl 静态链接 spike（2026-11-21，只出数据不实施）
+## musl 静态链接（spike 2026-11-21 → 0.9-B 已落地 2026-12）
+
+**0.9-B 已落地（2026-12）：正式 Release 构建切 musl——下一版（0.9-B 首个 tag，
+按 plan.md 版本化为 v0.9.0）起的 Linux 产物为静态 PIE，CI 实跑尚未发生，最终
+验证 = 下次 tag 构建时确认**（build.yml build-linux 已加 musl-tools + rustup
+target + `--target` 参数，并新增 fail-closed 静态性验证步骤；见下方「结论」）。
+以下为 spike 阶段（2026-11-21）的实测记录。
 
 plan 0.9-B 项。v0.8.3 glibc 前向不兼容事故（LESSONS 2026-11-15：runner 漂到
 glibc 2.43、24.04 部署机 2.39，二进制启动即崩防护下线）的终极解验证——
@@ -118,11 +124,20 @@ cc crate 自动找到 musl 工具链。预判的坑点全部没踩：
   417 包），musl 产物还能再瘦一圈。
 - 静态二进制对 systemd 部署、deploy.sh 回滚逻辑、CI 签名流程均无影响。
 
-### 结论：建议正式 Release 构建切 musl
+### 结论：正式 Release 构建已切 musl（0.9-B 已落地，2026-12）
 
-零代码改动、体积持平、全静态彻底消除「构建机 glibc ≥ 部署机」这一整类供应链
-漂移事故，运行验证通过。CI 落地步骤（不是零配置）：build.yml Linux job 需加
-`apt install musl-tools` + `rustup target add x86_64-unknown-linux-musl` +
-`--target` 参数（runner 镜像默认没有 musl-tools——spike 第一步就是装它）。
-切换后 ubuntu-24.04 的 runs-on 钉版从"必要守门"降级为"可松绑的偏好"。
-落地属于 0.9-B 实施（build.yml 双平台矩阵 + 验证一轮发布产物），本 spike 不实施。
+spike 验证为零代码改动、体积持平、全静态彻底消除「构建机 glibc ≥ 部署机」
+这一整类供应链漂移事故，运行验证通过——据此正式 Release 构建切 musl。
+build.yml build-linux 已实施（CI 落地步骤不是零配置）：`apt install
+musl-tools` + `rustup target add --toolchain stable
+x86_64-unknown-linux-musl` + `--target` 参数（照抄时别省 `--toolchain stable`
+——build.yml 里该步之后 default 链已切 nightly，省略版会装错链）
+（runner 镜像默认没有 musl-tools——spike 第一步就是装它），另加 fail-closed
+静态性验证步骤：`ldd` 报 not a dynamic executable / `readelf -d` 无 NEEDED
+才通过，产物回退动态链接即硬失败，挡在发布前。
+
+ubuntu-24.04 的 runs-on 钉版随之从"必要守门"降级为"工具链一致性偏好"：静态
+产物已不依赖构建机 glibc，钉版仍保留以固化 llvm-19（eBPF 重编）/musl-gcc
+版本，不做自动漂移升级。
+
+musl 构建的最终验证 = 下次 tag 构建时 CI 实跑 + 发布产物 ldd 检查。
