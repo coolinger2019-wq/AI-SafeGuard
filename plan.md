@@ -93,6 +93,16 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   - 工作量 0.5-1 天，风险低
 
 - [x] **P2-10 构建面钉版本与 GUI 隔离评估** ✅ 2026-11-21（build-windows 钉 windows-2022；gui gate 评估入 LESSONS：cargo tree 量化 gui-only 103 包/24.7% 包数、wgpu-glow 链拆不掉、CI 分钟近翻倍——结论暂缓到 musl 落地一并重评估）
+  - **重评估完成（2026-12-02，musl 落地后触发）**：win 417/314/103 包(24.7%)与旧
+    spike 持平；musl 489/296/193(39.5%)——Linux 产物 gui 死重远超旧估计（wayland/
+    x11/zbus/字体栈 +90 包）。实测 8 个 RUSTSEC vuln 全在 headless 树（gui 仅剩
+    unmaintained 警告）——**攻击面收益降权**，改以 musl 产物 40.48→≈18-20MB(估)
+    + SBOM −193 包 + CI 净持平为主收益。旧"CI 近翻倍"前提（全平台双变体）被
+    musl 落地消解：产物矩阵不变，仅 +1 headless test job。方案=平台-形态绑定
+    （build-linux `--no-default-features`、windows 保持 gui），隔离面 4 处改动
+    （Cargo.toml optional deps + main.rs cfg 两处 + 裸跑 fallback 5 行），
+    gui/ 5,867 行零改动，半天级。**结论：0.9.x 内做**；linux 桌面 GUI 需求出现
+    才重开
   - build.yml:68 Windows 产物仍在 `windows-latest`（漂移 runner）——
     LESSONS 的教训只钉了 Linux 侧
   - 方案：Windows 钉 `windows-2022`；feature gate `gui` 做评估 spike
@@ -186,7 +196,12 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 
 - **#53 凭据情报能力**（code，P3）：1525 次凭据观测的熵/复用/来源画像 →
   高频弱口令源升级封禁候选；与 #47 凭据喷洒检测联动
-- **musl 后续**：gui gate 重评估（P2-10 结论：与 musl 正交，musl 后 headless 再瘦一圈）
+- **musl 后续**：gui gate 重评估 ✅ 2026-12-02 已完成（结论见 P2-10 条：0.9.x 内做，
+  平台-形态绑定方案）
+- **gui gate 实施**（code，0.9.x）：Cargo.toml 4 依赖 optional + features gui(default)；
+  main.rs mod gui cfg 化 + else 分支 cfg 化；裸跑 fallback 提示 --headless；
+  ci.yml +1 headless test job；build-linux 加 --no-default-features——
+  落地后 musl 产物 ≈18-20MB、SBOM −193 包
 - [x] **listener 绑定健壮性** ✅ 2026-12-02（core::net 统一绑定面：蜜罐/管理 API/fed
   mTLS 三监听面共用；Unix bind 前设 SO_REUSEADDR 解 TIME_WAIT 竞态（man 7 ip 依据），
   Windows 不设——其语义是可被劫持的强制绑定（MSDN 明文），靠 AddrInUse 重试 3×500ms
