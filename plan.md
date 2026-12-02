@@ -139,17 +139,22 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 
 ## 本轮执行
 
-- [ ] **config 批处理**（subagent 1，VPS API 热更；fed 需重启）：
+- [x] **config 批处理** ✅ 2026-12-02（subagent 1 经 VPS API 热更/重启完成 + 独立审查
+  PASS：15/15 建议状态核实、7421 关闭确认、哈希链 272819/272819 完整）：
   #48 `detect.l7.ja4=true`；#49 `fed.enabled=false`（收口 7421 半开暴露，**重启生效**）；
   #50-config `ai.fp_ignore_min_severity="low"`（激活 14 天抑制窗口，解 pending=48 积压）；
   #55 intel 加 abuse.ch SSLBL 源（sslipblacklist.txt 纯 IP 格式，high/auto_block）+ interval 3600；
   #59 `detect.ttl_secs` 7200→86400（7200 观察窗口关闭：1:1 往复未收敛，AI 12-02 复核数据 add=426/remove=387）；
   #60 `exposure.auto_scan_secs=21600`（开启暴露面盘点）；
-  #56-config `event_retention_days` 365→180（磁盘 78% 防御性收缩；startup 归档 JSONL 哈希链可自验）
-- [ ] **musl 正式落地**（subagent 2，0.9-B 实施）：build.yml Linux job 切
+  #56-config `event_retention_days` 365→180（磁盘 78% 防御性收缩；startup 归档 JSONL 哈希链可自验）。
+  执行中发现：重启期 RDP 3389 触 TIME_WAIT 绑定竞态（listener 无 SO_REUSEADDR），
+  API 热启动已恢复——代码修复进下一轮
+- [x] **musl 正式落地** ✅ 2026-12-02（subagent 2，0.9-B 实施，build.yml + RELEASE.md
+  已提交 04c4a1e；独立审查 PASS：YAML/步序/eBPF 双重隔离/签名链兼容/缓存交互七项核查，
+  无阻塞；审查修复=readelf -h 前置守门堵 fail-open 边角）：build.yml Linux job 切
   `x86_64-unknown-linux-musl` 静态构建（musl-tools + target + --target；
   spike 已验证一次通过/体积持平/静态 PIE）；产物校验步骤（ldd 无 NEEDED）；
-  下次 tag 构建即验证
+  下次 tag 构建即验证（遗留：auditable×musl 组合 CI 实跑顺带确认；CHANGELOG 下版留痕）
 - [ ] **#61 核实**：蜜罐端口（2375/9200/445/3389/8000）无真实服务遮蔽
   ——预检已知全机仅 xray/cloudflared/aisafeguard，顺手复核即关闭
 
@@ -171,4 +176,7 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - **#53 凭据情报能力**（code，P3）：1525 次凭据观测的熵/复用/来源画像 →
   高频弱口令源升级封禁候选；与 #47 凭据喷洒检测联动
 - **musl 后续**：gui gate 重评估（P2-10 结论：与 musl 正交，musl 后 headless 再瘦一圈）
+- **listener 绑定健壮性**（code，P2）：RDP/SSH listener 补 SO_REUSEADDR——12-02
+  重启期 3389 触 TIME_WAIT 绑定竞态，服务起来了监听没起来（API 热启动恢复）；
+  绑定失败应重试退避而非静默失败
 
