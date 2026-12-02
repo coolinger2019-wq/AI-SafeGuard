@@ -1,7 +1,7 @@
 # AI-SafeGuard 改进计划（plan.md）
 
 > 生成于 2026-11-19，基于 software-architect 架构评估（全量 10 crates / 约 4.1 万行 Rust /
-> docs 与 CI 全量通读）+ 会话遗留事项。当前版本 v0.9.1（生产 VPS 单节点运行中）。
+> docs 与 CI 全量通读）+ 会话遗留事项。当前版本 v0.9.2（生产 VPS 单节点运行中）。
 > 完成一项就把对应条目打 ✅ 并在 CHANGELOG 留痕；本文件不替代 ROADMAP（能力向），
 > 只承载「接下来要做的改进」。
 
@@ -102,7 +102,9 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
     （build-linux `--no-default-features`、windows 保持 gui），隔离面 4 处改动
     （Cargo.toml optional deps + main.rs cfg 两处 + 裸跑 fallback 5 行），
     gui/ 5,867 行零改动，半天级。**结论：0.9.x 内做**；linux 桌面 GUI 需求出现
-    才重开
+    才重开。✅ **实施完成（v0.9.2）**：双变体 check/clippy 0 警告、测试 82/77、
+    审查 PASS；musl 产物 **40.48MB→18.38MB（−54.6%）** 实测，headless fallback
+    真机验证（VPS 裸跑输出完整用法 exit 2）；SBOM 依赖 489→296
   - build.yml:68 Windows 产物仍在 `windows-latest`（漂移 runner）——
     LESSONS 的教训只钉了 Linux 侧
   - 方案：Windows 钉 `windows-2022`；feature gate `gui` 做评估 spike
@@ -173,10 +175,11 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   本次 ss 实证复核一致：2375/9200/445/3389/8000 监听进程均为 aisafeguard，
   无真实服务遮蔽。全机常驻进程口径修正：aisafeguard + x-ui（xray 为其子进程）
   + sing-box（hysteria2 个人用）+ cloudflared——后三者为运营者自建代理栈）
-- [x] **生产部署 v0.9.0 / v0.9.1** ✅ 2026-12-02（deploy.sh 8 步全绿 ×2，哈希链
-  273093/273206 完整；v0.9.0 部署暴露孤儿态竞态 → 热启动恢复 → v0.9.1 长窗修复
-  后重部署 12/12 监听零干预；产物验证链：sha256/static-pie/0 NEEDED/ECDSA 验签
-  逐版全过）
+- [x] **生产部署 v0.9.0 / v0.9.1 / v0.9.2** ✅ 2026-12-02（deploy.sh 8 步全绿 ×3，
+  哈希链 273093/273206/273323 完整；v0.9.0 部署暴露孤儿态竞态 → 热启动恢复 →
+  v0.9.1 长窗修复后重部署 12/12 监听零干预；v0.9.2 headless 产物上线
+  （/usr/local/bin/aisafeguard = 18.38MB 静态 PIE）；产物验证链：
+  sha256/static-pie/0 NEEDED/ECDSA 验签逐版全过）
 - [x] **VPS 磁盘治理四项** ✅ 2026-12-02（用户授权后执行，回滚备份齐备）：
   ① x-ui/xray 日志 info→warning + access=none（洪水源头=面板 stats 轮询的
   dokodemo/dispatcher INFO 行，~95M/天 → 断流；代理端口全部恢复）；
@@ -209,10 +212,11 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   高频弱口令源升级封禁候选；与 #47 凭据喷洒检测联动
 - **musl 后续**：gui gate 重评估 ✅ 2026-12-02 已完成（结论见 P2-10 条：0.9.x 内做，
   平台-形态绑定方案）
-- **gui gate 实施**（code，0.9.x）：Cargo.toml 4 依赖 optional + features gui(default)；
-  main.rs mod gui cfg 化 + else 分支 cfg 化；裸跑 fallback 提示 --headless；
-  ci.yml +1 headless test job；build-linux 加 --no-default-features——
-  落地后 musl 产物 ≈18-20MB、SBOM −193 包
+- [x] **gui gate 实施** ✅ 2026-12-02（v0.9.2 交付）：Cargo.toml 4 依赖 optional +
+  features gui(default)；main.rs 10 处 cfg（mod gui/else 分支/embedded_console/
+  uac_child/try_relaunch_elevated）+ headless fallback；ci.yml test-headless
+  （单测 + clippy -D warnings 防门腐烂）；build-linux `--no-default-features`——
+  musl 产物 18.38MB（−54.6%）、SBOM −193 包；Windows 产物零变化
 - [x] **listener 绑定健壮性** ✅ 2026-12-02（core::net 统一绑定面：蜜罐/管理 API/fed
   mTLS 三监听面共用；Unix bind 前设 SO_REUSEADDR 解 TIME_WAIT 竞态（man 7 ip 依据），
   Windows 不设——其语义是可被劫持的强制绑定（MSDN 明文），靠 AddrInUse 重试 3×500ms
