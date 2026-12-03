@@ -139,6 +139,67 @@ impl RulesState {
     }
 }
 
+/// T3 凭据观测画像缓存：成功值与失败时间戳共用同一 TTL 窗口。
+/// status() 被 GUI（2s）与 Web（3s）轮询，没有这层每次轮询都要跑三条聚合；
+/// 失败走负缓存——窗口内不查库也不重复打日志，直接返回 Default。
+#[derive(Default)]
+pub struct CredentialProfileCache {
+    state: Mutex<CredentialProfileCacheState>,
+}
+
+#[derive(Default)]
+struct CredentialProfileCacheState {
+    /// 最近一次成功聚合（取值时刻, 画像）
+    success: Option<(Instant, aisafeguard_store::CredentialProfile)>,
+    /// 最近一次失败时刻（负缓存）
+    failure: Option<Instant>,
+}
+
+/// 画像缓存 TTL：一个窗口内至多一次查库；持久故障至多一条 warn。
+const CREDENTIAL_PROFILE_TTL: Duration = Duration::from_secs(60);
+
+impl CredentialProfileCache {
+    /// 命中直接 clone；未命中才调用 compute。`now` 由调用方注入（单测可控 TTL）。
+    /// compute 失败：记失败时刻、warn 一次、返回 Default（不向上传播错误）。
+    pub fn get(
+        &self,
+        now: Instant,
+        ttl: Duration,
+        compute: impl FnOnce() -> Result<aisafeguard_store::CredentialProfile>,
+    ) -> aisafeguard_store::CredentialProfile {
+        let mut st = self.state.lock().expect("凭据画像缓存锁中毒");
+        if let Some((_, profile)) = st
+            .success
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < ttl)
+        {
+            return profile.clone();
+        }
+        if st
+            .failure
+            .is_some_and(|at| now.saturating_duration_since(at) < ttl)
+        {
+            return Default::default();
+        }
+        match compute() {
+            Ok(profile) => {
+                st.failure = None;
+                st.success = Some((now, profile.clone()));
+                profile
+            }
+            Err(e) => {
+                st.success = None;
+                st.failure = Some(now);
+                tracing::warn!(
+                    "凭证观测画像聚合失败（按空处理，{}s 内不重试）: {e}",
+                    ttl.as_secs()
+                );
+                Default::default()
+            }
+        }
+    }
+}
+
 /// 引擎对外契约：GUI 与 REST API 都只调用这里的方法，
 /// 保证两条控制通道行为一致（0.2 远程控制台直接复用）。
 pub struct EngineHandle {
@@ -164,6 +225,8 @@ pub struct EngineHandle {
     pub local_accounts: Arc<RwLock<std::collections::HashSet<String>>>,
     /// 凭证库（0.5.10 H200）：AI 慢路径上下文也要读（H310 只取掩码形态）
     pub credentials: Arc<CredentialStore>,
+    /// T3 凭据观测画像缓存：status() 的 30 天聚合按 60s TTL 复用（含失败负缓存）
+    pub credential_profile_cache: CredentialProfileCache,
     /// 多机印证引擎（0.6 F200）：协调者侧内存滑动窗；agent 侧闲置（不参与计算）。
     /// min_peers quorum 门控的数据源（0.4 的 fed_reporter_count 已随
     /// 「协调者不持久化节点事件」切换至此）
@@ -263,6 +326,10 @@ pub struct StatusReport {
     /// F802 转化漏斗（7 天窗）：hit→detection→proposal→applied + 命中 Top 监听器
     #[serde(default)]
     pub funnel_7d: aisafeguard_store::FunnelStats,
+    /// T3 凭据观测画像（30 天窗、Top 10）：来源/用户名聚合，只读可观测，
+    /// 不接自动封禁也不生成建议
+    #[serde(default)]
+    pub credential_profile: aisafeguard_store::CredentialProfile,
     /// 情报订阅状态（订阅反馈：在库条数 + 上次拉取结果）
     pub intel: IntelStatus,
     /// P0-2：事件总线消费者 lag 累计丢失事件数（证据空窗可观测；重启清零）
@@ -437,6 +504,13 @@ impl EngineHandle {
                 .store
                 .funnel_since(now_ts() - 7 * 86_400)
                 .unwrap_or_default(),
+            // T3 凭据观测画像：30 天窗、Top 10；60s TTL 缓存（失败负缓存，
+            // 窗口内不再查库/不打日志，按空处理，绝不中断 status）
+            credential_profile: self.credential_profile_cache.get(
+                Instant::now(),
+                CREDENTIAL_PROFILE_TTL,
+                || self.credentials.profile(now_ts() - 30 * 86_400, 10),
+            ),
             ai: AiStatus {
                 enabled: cfg.ai.enabled,
                 model: cfg.ai.model.clone(),
@@ -3701,6 +3775,7 @@ mod tests {
                 credentials: Arc::new(
                     CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
                 ),
+                credential_profile_cache: CredentialProfileCache::default(),
                 corroboration: Arc::new(Mutex::new(
                     crate::corroboration::CorroborationEngine::default(),
                 )),
@@ -3869,6 +3944,7 @@ mod tests {
                 credentials: Arc::new(
                     CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
                 ),
+                credential_profile_cache: CredentialProfileCache::default(),
                 corroboration: Arc::new(Mutex::new(
                     crate::corroboration::CorroborationEngine::default(),
                 )),
@@ -4523,5 +4599,76 @@ mod tests {
         };
         assert!(apply_block(&f.fw, &f.store, &f.bus, &spec, "test", None).is_err());
         assert!(f.fw.added.lock().unwrap().is_empty());
+    }
+
+    /// T3 缓存：TTL 内复用成功值，过期重查（边界语义：恰满 TTL 即过期）。
+    #[test]
+    fn credential_profile_cache_reuses_within_ttl() {
+        let cache = CredentialProfileCache::default();
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0u32);
+        let profile = || -> Result<aisafeguard_store::CredentialProfile> {
+            calls.set(calls.get() + 1);
+            Ok(aisafeguard_store::CredentialProfile {
+                total: 5,
+                ..Default::default()
+            })
+        };
+
+        assert_eq!(cache.get(t0, ttl, profile).total, 5);
+        assert_eq!(calls.get(), 1);
+        // 窗口内命中：不再查库
+        assert_eq!(
+            cache.get(t0 + Duration::from_secs(59), ttl, profile).total,
+            5
+        );
+        assert_eq!(calls.get(), 1);
+        // 恰满 TTL：过期重查
+        assert_eq!(cache.get(t0 + ttl, ttl, profile).total, 5);
+        assert_eq!(calls.get(), 2);
+    }
+
+    /// T3 缓存：查询失败走负缓存——窗口内不重查（warn 只在失败当次打一条），
+    /// 窗口过期后重试，成功即恢复并清除负缓存。
+    #[test]
+    fn credential_profile_cache_negative_caches_failure() {
+        let cache = CredentialProfileCache::default();
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0u32);
+        let failing = || -> Result<aisafeguard_store::CredentialProfile> {
+            calls.set(calls.get() + 1);
+            Err(Error::Store("boom".into()))
+        };
+        let ok = || -> Result<aisafeguard_store::CredentialProfile> {
+            calls.set(calls.get() + 1);
+            Ok(aisafeguard_store::CredentialProfile {
+                total: 2,
+                ..Default::default()
+            })
+        };
+
+        // 首次失败：按空返回 + 一次查库/一条 warn
+        assert_eq!(
+            cache.get(t0, ttl, failing),
+            aisafeguard_store::CredentialProfile::default()
+        );
+        assert_eq!(calls.get(), 1);
+        // 负缓存窗口内：不查库、不重复打日志，仍返回 Default
+        assert_eq!(
+            cache.get(t0 + Duration::from_secs(59), ttl, failing),
+            aisafeguard_store::CredentialProfile::default()
+        );
+        assert_eq!(calls.get(), 1);
+        // 窗口过期：重试；成功清除负缓存
+        assert_eq!(cache.get(t0 + ttl, ttl, ok).total, 2);
+        assert_eq!(calls.get(), 2);
+        // 恢复后正常命中
+        assert_eq!(
+            cache.get(t0 + ttl + Duration::from_secs(1), ttl, ok).total,
+            2
+        );
+        assert_eq!(calls.get(), 2);
     }
 }

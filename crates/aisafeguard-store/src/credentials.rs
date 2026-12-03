@@ -2,8 +2,9 @@
 //!
 //! 与主事件库分离的红线依据：凭证库文件权限单独压 0600（Unix），不随主库走；
 //! 口令只存 argon2id PHC 哈希（含随机盐，不可逆），明文在蜜罐会话内即丢弃。
-//! 本库不进 API、不进 GUI 事件流——展示层需要的凭证信息走 events 表的
-//! credential_observed 行（只有用户名，无哈希）。
+//! 本库不进 GUI 事件流，也不出原始记录——展示层需要的凭证信息走 events 表的
+//! credential_observed 行（只有用户名，无哈希）；对外只经 /api/status 暴露
+//! 聚合画像（T3：30 天窗口的来源/用户名计数，无哈希、无口令）。
 //!
 //! 查询口径：喷洒比对按 `lower(username)`（Windows 用户名不区分大小写）；
 //! 跨协议撞库按同一 (remote_ip, pass_hash) 的去重协议数。
@@ -13,6 +14,45 @@ use std::sync::Mutex;
 
 use aisafeguard_core::error::{Error, Result};
 use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+/// 凭据观测画像（T3 可观测 MVP）：窗口内的只读聚合，不参与封禁/建议链路。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct CredentialProfile {
+    /// 窗口内观测总数
+    pub total: i64,
+    /// 窗口内来源 IP 数
+    pub source_ips: i64,
+    /// 窗口内去重用户名数（lower 归一）
+    pub distinct_users: i64,
+    /// 来源画像（按 attempts 降序取 top N）
+    pub top_sources: Vec<CredentialSource>,
+    /// 用户名复用画像（按 source_ips 降序、attempts 降序取 top N）
+    pub top_usernames: Vec<CredentialUsername>,
+}
+
+/// 单个来源 IP 的观测画像。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct CredentialSource {
+    pub remote_ip: String,
+    /// 窗口内尝试次数
+    pub attempts: i64,
+    /// 窗口内试过的去重用户名数（lower 归一）
+    pub distinct_users: i64,
+    /// 窗口内最近一次观测时间
+    pub last_ts: i64,
+}
+
+/// 单个用户名（lower 归一）的复用画像：被多少来源 IP 试过。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct CredentialUsername {
+    /// 展示为小写（lower 归一）
+    pub username: String,
+    /// 窗口内被尝试总次数
+    pub attempts: i64,
+    /// 窗口内尝试过该用户名的去重来源 IP 数
+    pub source_ips: i64,
+}
 
 /// 一条凭证观察的展示形态（H310 AI 上下文用）：刻意不含哈希。
 pub struct CredObservation {
@@ -192,6 +232,73 @@ impl CredentialStore {
             .map_err(|e| Error::Store(e.to_string()))?;
         Ok(n)
     }
+
+    /// 凭据观测画像（T3）：窗口内按来源 IP / 用户名聚合 top N，纯只读。
+    /// 窗口语义与既有查询一致：`ts >= since`（含窗口起点）。空库返回全 0/空 vec。
+    pub fn profile(&self, since: i64, top: u32) -> Result<CredentialProfile> {
+        let conn = self.lock()?;
+        let (total, source_ips, distinct_users) = conn
+            .query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT remote_ip), COUNT(DISTINCT lower(username))
+                 FROM credentials WHERE ts >= ?1",
+                params![since],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                // remote_ip 兜底排序只为结果确定（同 attempts 时不受插入顺序影响）
+                "SELECT remote_ip, COUNT(*) AS attempts,
+                        COUNT(DISTINCT lower(username)) AS users, MAX(ts) AS last_ts
+                 FROM credentials WHERE ts >= ?1
+                 GROUP BY remote_ip
+                 ORDER BY attempts DESC, remote_ip ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let top_sources = stmt
+            .query_map(params![since, top as i64], |r| {
+                Ok(CredentialSource {
+                    remote_ip: r.get(0)?,
+                    attempts: r.get(1)?,
+                    distinct_users: r.get(2)?,
+                    last_ts: r.get(3)?,
+                })
+            })
+            .map_err(|e| Error::Store(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Store(e.to_string()))?;
+        drop(stmt);
+        let mut stmt = conn
+            .prepare(
+                // 复用广度优先（多少来源试过同一用户名），再按总次数，username 兜底定序
+                "SELECT lower(username) AS username, COUNT(*) AS attempts,
+                        COUNT(DISTINCT remote_ip) AS ips
+                 FROM credentials WHERE ts >= ?1
+                 GROUP BY lower(username)
+                 ORDER BY ips DESC, attempts DESC, username ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let top_usernames = stmt
+            .query_map(params![since, top as i64], |r| {
+                Ok(CredentialUsername {
+                    username: r.get(0)?,
+                    attempts: r.get(1)?,
+                    source_ips: r.get(2)?,
+                })
+            })
+            .map_err(|e| Error::Store(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Store(e.to_string()))?;
+        Ok(CredentialProfile {
+            total,
+            source_ips,
+            distinct_users,
+            top_sources,
+            top_usernames,
+        })
+    }
 }
 
 use std::sync::MutexGuard;
@@ -206,6 +313,171 @@ mod tests {
         let path = dir.join("credentials.db");
         let store = CredentialStore::open(&path).unwrap();
         (path, store)
+    }
+
+    /// 测试用的最简记录（画像不关心端口/监听器/哈希）。
+    fn cred<'a>(ts: i64, ip: &'a str, user: &'a str) -> CredentialRecord<'a> {
+        CredentialRecord {
+            ts,
+            remote_ip: ip,
+            remote_port: 0,
+            listener: "ssh",
+            protocol: "ssh",
+            username: user,
+            pass_hash: "",
+        }
+    }
+
+    /// T3：来源/用户名聚合与排序、窗口过滤、lower(username) 合并与展示。
+    #[test]
+    fn profile_aggregates_window_and_orders() {
+        let (path, store) = open_tmp("profile");
+        let now = aisafeguard_core::now_ts();
+        let since = now - 30 * 86400;
+        for r in [
+            // 来源 1：3 次，两个去重用户名（Root/root 合并），最近 now-10
+            cred(now - 10, "10.0.0.1", "Root"),
+            cred(now - 20, "10.0.0.1", "root"),
+            cred(now - 30, "10.0.0.1", "admin"),
+            // 来源 2：3 次，单一用户名（ADMIN 并入 admin），最近 now-40
+            cred(now - 40, "10.0.0.2", "ADMIN"),
+            cred(now - 50, "10.0.0.2", "admin"),
+            cred(since, "10.0.0.2", "admin"), // 恰在窗口起点：包含
+            // 来源 3：窗口内 1 次 + 窗口外 1 次（不计入）
+            cred(now - 60, "10.0.0.3", "Oracle"),
+            cred(since - 1, "10.0.0.3", "oracle"),
+        ] {
+            store.insert(r).unwrap();
+        }
+
+        let p = store.profile(since, 10).unwrap();
+        assert_eq!(p.total, 7);
+        assert_eq!(p.source_ips, 3);
+        assert_eq!(p.distinct_users, 3); // root / admin / oracle
+
+        // 来源：attempts 降序；同次数按 remote_ip 升序兜底
+        assert_eq!(
+            p.top_sources,
+            vec![
+                CredentialSource {
+                    remote_ip: "10.0.0.1".into(),
+                    attempts: 3,
+                    distinct_users: 2,
+                    last_ts: now - 10,
+                },
+                CredentialSource {
+                    remote_ip: "10.0.0.2".into(),
+                    attempts: 3,
+                    distinct_users: 1,
+                    last_ts: now - 40,
+                },
+                CredentialSource {
+                    remote_ip: "10.0.0.3".into(),
+                    attempts: 1,
+                    distinct_users: 1,
+                    last_ts: now - 60,
+                },
+            ]
+        );
+
+        // 用户名：source_ips 降序 → attempts 降序 → 名称升序；展示小写
+        assert_eq!(
+            p.top_usernames,
+            vec![
+                CredentialUsername {
+                    username: "admin".into(),
+                    attempts: 4,
+                    source_ips: 2,
+                },
+                CredentialUsername {
+                    username: "root".into(),
+                    attempts: 2,
+                    source_ips: 1,
+                },
+                CredentialUsername {
+                    username: "oracle".into(),
+                    attempts: 1,
+                    source_ips: 1,
+                },
+            ]
+        );
+
+        // top N 截断
+        let top2 = store.profile(since, 2).unwrap();
+        assert_eq!(top2.top_sources.len(), 2);
+        assert_eq!(top2.top_usernames.len(), 2);
+        assert_eq!(top2.top_usernames[1].username, "root");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// T3：空库返回全 0/空 vec，不报错。
+    #[test]
+    fn profile_empty_db_is_zeroed() {
+        let (path, store) = open_tmp("profile-empty");
+        let p = store
+            .profile(aisafeguard_core::now_ts() - 30 * 86400, 10)
+            .unwrap();
+        assert_eq!(p, CredentialProfile::default());
+        assert!(p.top_sources.is_empty());
+        assert!(p.top_usernames.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// T3：窗口语义锁定为 `ts >= since`——起点那一秒包含，前一秒排除。
+    #[test]
+    fn profile_window_boundary_inclusive() {
+        let (path, store) = open_tmp("profile-boundary");
+        let since = aisafeguard_core::now_ts() - 30 * 86400;
+        store.insert(cred(since, "7.7.7.7", "edge")).unwrap();
+        store.insert(cred(since - 1, "8.8.8.8", "outside")).unwrap();
+
+        let p = store.profile(since, 10).unwrap();
+        assert_eq!(p.total, 1);
+        assert_eq!(p.source_ips, 1);
+        assert_eq!(p.distinct_users, 1);
+        assert_eq!(p.top_sources.len(), 1);
+        assert_eq!(p.top_sources[0].remote_ip, "7.7.7.7");
+        assert_eq!(p.top_sources[0].last_ts, since);
+        assert_eq!(p.top_usernames[0].username, "edge");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// T3：完全并列的用户名按 username 升序确定；top=0 列表为空但汇总仍正确。
+    #[test]
+    fn profile_tie_break_and_zero_top() {
+        let (path, store) = open_tmp("profile-ties");
+        let now = aisafeguard_core::now_ts();
+        let since = now - 30 * 86400;
+        // secret_y 先插入，排序仍须按用户名升序给出 secret_x → secret_y
+        store.insert(cred(now, "5.5.5.5", "secret_y")).unwrap();
+        store.insert(cred(now, "6.6.6.6", "secret_x")).unwrap();
+
+        let p = store.profile(since, 10).unwrap();
+        assert_eq!(p.total, 2);
+        assert_eq!(p.source_ips, 2);
+        assert_eq!(p.distinct_users, 2);
+        let names: Vec<&str> = p
+            .top_usernames
+            .iter()
+            .map(|u| u.username.as_str())
+            .collect();
+        assert_eq!(names, vec!["secret_x", "secret_y"]);
+        assert!(
+            p.top_usernames
+                .iter()
+                .all(|u| u.source_ips == 1 && u.attempts == 1)
+        );
+
+        // top=0：只截断列表，不影响汇总
+        let z = store.profile(since, 0).unwrap();
+        assert!(z.top_sources.is_empty());
+        assert!(z.top_usernames.is_empty());
+        assert_eq!(z.total, 2);
+        assert_eq!(z.source_ips, 2);
+        assert_eq!(z.distinct_users, 2);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

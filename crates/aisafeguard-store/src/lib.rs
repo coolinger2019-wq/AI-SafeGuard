@@ -27,7 +27,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use credentials::{CredentialRecord, CredentialStore};
+pub use credentials::{CredentialProfile, CredentialRecord, CredentialStore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventRow {
