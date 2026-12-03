@@ -187,6 +187,12 @@ mod metrics_tests {
             data_dir_used_bytes: 42_000,
             data_dir_total_bytes: 100_000,
             data_dir_used_percent: 42,
+            fp_marks_7d: 3,
+            listener_stats: vec![
+                ("rdp".into(), 12, 3, 2),
+                ("ssh".into(), 0, 0, 0),
+                ("other".into(), 1, 0, 4),
+            ],
             xdp_attached: false,
         };
         let text = render_metrics(&snap);
@@ -204,10 +210,20 @@ mod metrics_tests {
             "data_dir_used_bytes 42000",
             "data_dir_total_bytes 100000",
             "data_dir_used_percent 42",
+            "fp_marks_7d 3",
             "xdp_attached 0",
             "listener_up_total 1",
             "listener_up{name=\"rdp\"} 1",
             "listener_up{name=\"ssh\"} 0",
+            "listener_hits_7d{name=\"rdp\"} 12",
+            "listener_credentials_7d{name=\"rdp\"} 3",
+            "listener_blocks_7d{name=\"rdp\"} 2",
+            "listener_hits_7d{name=\"ssh\"} 0",
+            "listener_credentials_7d{name=\"ssh\"} 0",
+            "listener_blocks_7d{name=\"ssh\"} 0",
+            "listener_hits_7d{name=\"other\"} 1",
+            "listener_credentials_7d{name=\"other\"} 0",
+            "listener_blocks_7d{name=\"other\"} 4",
         ];
         for w in want {
             assert!(
@@ -223,6 +239,50 @@ mod metrics_tests {
                 .parse::<u64>()
                 .unwrap_or_else(|_| panic!("指标行数值必须是非负整数: {line}"));
         }
+    }
+
+    /// T2 空快照：新指标行必须在且为 0；无 listener 数据时不出逐 listener 行
+    /// （脚本按行取值不因缺行中断）。
+    #[test]
+    fn metrics_empty_snapshot_has_zero_fp_marks() {
+        let text = render_metrics(&MetricsSnapshot::default());
+        assert!(
+            text.lines().any(|l| l == "fp_marks_7d 0"),
+            "缺少 fp_marks_7d 0:\n{text}"
+        );
+        assert!(
+            !text.contains("listener_hits_7d"),
+            "无 listener 数据不应有逐 listener 行:\n{text}"
+        );
+    }
+
+    /// P2 label 转义：引号/反斜杠/换行不得截断或劈开指标行；既有
+    /// listener_up 与新增三行同一转义口径。
+    #[test]
+    fn metrics_escapes_label_values() {
+        let weird = "a\"b\\c\nd";
+        let snap = MetricsSnapshot {
+            listeners: vec![(weird.into(), true)],
+            listener_stats: vec![(weird.into(), 1, 2, 3)],
+            ..Default::default()
+        };
+        let text = render_metrics(&snap);
+        let want = [
+            "listener_up{name=\"a\\\"b\\\\c\\nd\"} 1",
+            "listener_hits_7d{name=\"a\\\"b\\\\c\\nd\"} 1",
+            "listener_credentials_7d{name=\"a\\\"b\\\\c\\nd\"} 2",
+            "listener_blocks_7d{name=\"a\\\"b\\\\c\\nd\"} 3",
+        ];
+        for w in want {
+            assert!(
+                text.lines().any(|l| l == w),
+                "缺少转义行 {w}\n实际输出:\n{text}"
+            );
+        }
+        assert!(
+            !text.lines().any(|l| l.starts_with("nd\"}")),
+            "换行未转义，指标行被劈开:\n{text}"
+        );
     }
 }
 
@@ -250,6 +310,22 @@ async fn metrics(State(s): State<AppState>) -> Response {
         render_metrics(&snap),
     )
         .into_response()
+}
+
+/// Prometheus 文本格式的 label 值转义（反斜杠、双引号、换行）。
+/// 监听器名来自配置（手写/API 写入），不转义会让指标行被引号截断或换行劈成
+/// 两行，脚本解析直接错位。
+fn escape_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// 指标文本渲染（纯函数，单测直接断言行与数值）。
@@ -284,13 +360,24 @@ fn render_metrics(m: &crate::engine::MetricsSnapshot) -> String {
         "data_dir_used_percent {}\n",
         m.data_dir_used_percent
     ));
+    // T2 listener 7d 产出：误报标记 + 每监听器命中/凭据/新增封禁
+    out.push_str(&format!("fp_marks_7d {}\n", m.fp_marks_7d));
     out.push_str(&format!("xdp_attached {}\n", u64::from(m.xdp_attached)));
     out.push_str(&format!("listener_up_total {}\n", m.listener_up_total));
     for (name, up) in &m.listeners {
         out.push_str(&format!(
-            "listener_up{{name=\"{name}\"}} {}\n",
+            "listener_up{{name=\"{}\"}} {}\n",
+            escape_label(name),
             u64::from(*up)
         ));
+    }
+    for (name, hits, credentials, blocks) in &m.listener_stats {
+        let name = escape_label(name);
+        out.push_str(&format!("listener_hits_7d{{name=\"{name}\"}} {hits}\n"));
+        out.push_str(&format!(
+            "listener_credentials_7d{{name=\"{name}\"}} {credentials}\n"
+        ));
+        out.push_str(&format!("listener_blocks_7d{{name=\"{name}\"}} {blocks}\n"));
     }
     out
 }

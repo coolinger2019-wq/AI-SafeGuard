@@ -1,13 +1,29 @@
 //! events 表域（P1-4 自 lib.rs 拆出）：事件流水与哈希链（insert/verify/prune/导出）。
 
 use crate::{
-    ChainReport, EventRow, ListenerCount, StatsSummary, Store, TopIp, canonical_event, chain_hash,
+    ChainReport, EventRow, ListenerCount, ListenerOutput, StatsSummary, Store, TopIp,
+    canonical_event, chain_hash,
 };
 use aisafeguard_core::error::{Error, Result};
 use aisafeguard_core::event::SecurityEvent;
 use rusqlite::params;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
+
+/// 从 `firewall_add` 事件 summary 解析目标端口：apply_block 的 detail 文案为
+/// `封禁 {dir} {proto} 源 {ip} 目标端口 {port}`，端口取数字或「任意」。
+/// 用 rsplit 取最后一次出现（规则名可能含同样字样）；解析失败按 None
+/// （任意端口）——保守归「其他」，绝不把未知封禁错误计到某个 listener。
+fn block_port_of_summary(summary: &str) -> Option<u16> {
+    summary
+        .rsplit_once("目标端口 ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
 
 /// events 表完整列清单（三处查询共用：recent_events / recent_honeypot_hits / verify_chain）。
 /// 新列追加在 tls_ja4 之后、prev_hash/hash 之前——链列永远最后两列。
@@ -304,6 +320,61 @@ impl Store {
             unique_ips: unique,
             top_ips,
             per_listener,
+        })
+    }
+
+    /// 7d listener 产出聚合（T2）：按 listener 分组的命中/凭据 + 按目标端口
+    /// 分组的新增封禁 + 窗内误报标记数。封禁取事件流水而非 rules 表：规则到期
+    /// 会被删除，只剩事件能还原 7d 新增产出。三部分一次取齐，供 engine 60s
+    /// 缓存复用（GUI 2s / Web 3s 轮询不重复扫表）。
+    pub fn listener_output_since(&self, since: i64) -> Result<ListenerOutput> {
+        let conn = self.lock()?;
+        // 事件侧一次分组：SUM(CASE) 比两次独立 GROUP BY 少扫一遍
+        let mut stmt = conn
+            .prepare(
+                "SELECT listener,
+                        COALESCE(SUM(kind = 'honeypot_hit'), 0),
+                        COALESCE(SUM(kind = 'credential_observed'), 0)
+                 FROM events
+                 WHERE kind IN ('honeypot_hit', 'credential_observed') AND ts >= ?1
+                 GROUP BY listener ORDER BY listener",
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let events = stmt
+            .query_map(params![since], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| Error::Store(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Store(e.to_string()))?;
+        // 封禁侧：窗口内 firewall_add 事件按 summary 中的目标端口归组
+        // （与 metrics_since 的 summary 文本口径同风格，兼容历史行）
+        let mut stmt = conn
+            .prepare(
+                "SELECT summary FROM events
+                 WHERE kind = 'firewall_add' AND ts >= ?1",
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let mut blocks: BTreeMap<Option<u16>, i64> = BTreeMap::new();
+        let rows = stmt
+            .query_map(params![since], |r| r.get::<_, String>(0))
+            .map_err(|e| Error::Store(e.to_string()))?;
+        for row in rows {
+            let summary = row.map_err(|e| Error::Store(e.to_string()))?;
+            *blocks.entry(block_port_of_summary(&summary)).or_default() += 1;
+        }
+        let blocks_by_port = blocks.into_iter().collect();
+        let fp_marks = conn
+            .query_row(
+                "SELECT COUNT(*) FROM fp_feedback WHERE last_ts >= ?1",
+                params![since],
+                |r| r.get(0),
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        Ok(ListenerOutput {
+            events,
+            blocks_by_port,
+            fp_marks,
         })
     }
 

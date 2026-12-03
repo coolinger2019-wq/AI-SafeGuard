@@ -270,6 +270,31 @@ impl Default for HoneypotConfig {
     }
 }
 
+impl HoneypotConfig {
+    /// 监听器名约束（T2 listener 产出按名聚合的前提）：空名、重名与保留名
+    /// （「其他」/other）会让状态行出现歧义或与聚合归集行冲突，配置解析/落盘
+    /// 阶段直接拒绝。只校验配置监听器；运行期模板监听器不进本表（按名统计
+    /// 仅覆盖配置监听器，模板/未配置归「其他」）。
+    pub fn validate_listeners(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for l in &self.listeners {
+            let name = l.name.trim();
+            if name.is_empty() {
+                return Err(Error::Config("蜜罐监听器名不能为空".into()));
+            }
+            if name == "其他" || name.eq_ignore_ascii_case("other") {
+                return Err(Error::Config(format!(
+                    "蜜罐监听器名「{name}」为保留名（聚合统计的「其他」归集行）"
+                )));
+            }
+            if !seen.insert(name) {
+                return Err(Error::Config(format!("蜜罐监听器名重复: {name}")));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// kind 取值：ssh | http | telnet | generic | mysql | redis（未知 kind 按 generic 处理）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -798,6 +823,12 @@ pub struct ExposureConfig {
 }
 
 impl AppConfig {
+    /// 配置语义校验（解析成功后、落盘/生效前）。当前约束监听器名；
+    /// 后续新增跨字段约束统一挂这里，避免各写路径漏校验。
+    pub fn validate(&self) -> Result<()> {
+        self.honeypot.validate_listeners()
+    }
+
     /// 返回 (配置, 文件是否为本次新建)
     pub fn load(path: &Path) -> Result<(Self, bool)> {
         if !path.exists() {
@@ -812,6 +843,7 @@ impl AppConfig {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| Error::Config(format!("读取配置失败: {e}")))?;
         let cfg = Self::parse_with_migration(path, &raw)?;
+        cfg.validate()?;
         Ok((cfg, false))
     }
 
@@ -849,6 +881,7 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Error::Config(format!("创建配置目录失败: {e}")))?;
@@ -1238,5 +1271,43 @@ kind = "mysql"
         let back: HoneypotConfig = toml::from_str(&text).expect("GUI 保存的 toml 应可回读");
         assert!(!back.listeners[0].enabled);
         assert_eq!(back, disabled);
+    }
+
+    /// T2 监听器名校验：空名/重名/保留名在解析落盘前拒绝；合法配置通过。
+    /// 重名会让按名聚合出现歧义，保留名会与「其他」归集行冲突。
+    #[test]
+    fn listener_name_validation_rejects_empty_duplicate_and_reserved() {
+        let listener = |name: &str| ListenerConfig {
+            name: name.into(),
+            port: 2222,
+            kind: "ssh".into(),
+            enabled: true,
+        };
+        let cfg_with = |names: &[&str]| AppConfig {
+            honeypot: HoneypotConfig {
+                listeners: names.iter().map(|n| listener(n)).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(cfg_with(&["ssh", "http"]).validate().is_ok());
+        let err = cfg_with(&[""]).validate().unwrap_err().to_string();
+        assert!(err.contains("不能为空"), "{err}");
+        let err = cfg_with(&["ssh", "ssh"])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("重复"), "{err}");
+        // trim 后重名同样拒绝（避免 " ssh " 绕过按名对齐）
+        let err = cfg_with(&["ssh", " ssh "])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("重复"), "{err}");
+        for reserved in ["其他", "other", "OTHER"] {
+            let err = cfg_with(&[reserved]).validate().unwrap_err().to_string();
+            assert!(err.contains("保留名"), "{reserved}: {err}");
+        }
     }
 }

@@ -6,14 +6,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use aisafeguard_ai::AiClient;
-use aisafeguard_core::config::{AiConfig, AppConfig, DetectConfig};
+use aisafeguard_core::config::{AiConfig, AppConfig, DetectConfig, ListenerConfig};
 use aisafeguard_core::disk;
 use aisafeguard_core::error::{Error, Result};
 use aisafeguard_core::event::{EventBus, SecurityEvent};
 use aisafeguard_core::{now_ts, secrets};
 use aisafeguard_firewall::{BlockSpec, Direction, Firewall, Protocol, RULE_PREFIX};
 use aisafeguard_store::{
-    AiRunRow, CredentialStore, EventRow, ProposalRow, RuleRow, StatsSummary, Store,
+    AiRunRow, CredentialStore, EventRow, ListenerOutput, ProposalRow, RuleRow, StatsSummary, Store,
 };
 use serde::{Deserialize, Serialize};
 
@@ -139,66 +139,90 @@ impl RulesState {
     }
 }
 
-/// T3 凭据观测画像缓存：成功值与失败时间戳共用同一 TTL 窗口。
-/// status() 被 GUI（2s）与 Web（3s）轮询，没有这层每次轮询都要跑三条聚合；
-/// 失败走负缓存——窗口内不查库也不重复打日志，直接返回 Default。
-#[derive(Default)]
-pub struct CredentialProfileCache {
-    state: Mutex<CredentialProfileCacheState>,
+/// 可注入 now 的 TTL 缓存（T3 凭据画像 / T2 listener 产出共用）：
+/// status() 被 GUI（2s）与 Web（3s）轮询，没有这层每次轮询都要重跑聚合；
+/// 失败走负缓存——窗口内不查库也不重复打日志，按调用方给的兜底值返回。
+/// `label` 只用于失败日志，指明是哪个聚合。
+pub struct TtlCache<T> {
+    label: &'static str,
+    state: Mutex<TtlCacheState<T>>,
 }
 
 #[derive(Default)]
-struct CredentialProfileCacheState {
-    /// 最近一次成功聚合（取值时刻, 画像）
-    success: Option<(Instant, aisafeguard_store::CredentialProfile)>,
+struct TtlCacheState<T> {
+    /// 最近一次成功聚合（取值时刻, 值）
+    success: Option<(Instant, T)>,
     /// 最近一次失败时刻（负缓存）
     failure: Option<Instant>,
 }
 
-/// 画像缓存 TTL：一个窗口内至多一次查库；持久故障至多一条 warn。
-const CREDENTIAL_PROFILE_TTL: Duration = Duration::from_secs(60);
+impl<T: Clone + Default> TtlCache<T> {
+    pub fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            state: Mutex::new(TtlCacheState::default()),
+        }
+    }
 
-impl CredentialProfileCache {
-    /// 命中直接 clone；未命中才调用 compute。`now` 由调用方注入（单测可控 TTL）。
-    /// compute 失败：记失败时刻、warn 一次、返回 Default（不向上传播错误）。
-    pub fn get(
+    /// 命中直接 clone；未命中才调用 compute。失败返回 `T::default()`。
+    /// `now` 由调用方注入（单测可控 TTL）。
+    pub fn get(&self, now: Instant, ttl: Duration, compute: impl FnOnce() -> Result<T>) -> T {
+        self.get_with_fallback(now, ttl, T::default, compute)
+    }
+
+    /// 同 `get`，但失败（含负缓存命中）用 `fallback` 构造返回值。
+    /// listener 产出用它在故障时保持「配置监听器全 0 行」的序列集合稳定，
+    /// 与 listener_up 行对齐（脚本按行解析不会因整段消失而误读）。
+    pub fn get_with_fallback(
         &self,
         now: Instant,
         ttl: Duration,
-        compute: impl FnOnce() -> Result<aisafeguard_store::CredentialProfile>,
-    ) -> aisafeguard_store::CredentialProfile {
-        let mut st = self.state.lock().expect("凭据画像缓存锁中毒");
-        if let Some((_, profile)) = st
+        fallback: impl FnOnce() -> T,
+        compute: impl FnOnce() -> Result<T>,
+    ) -> T {
+        let mut st = self.state.lock().expect("缓存锁中毒");
+        if let Some((_, value)) = st
             .success
             .as_ref()
             .filter(|(at, _)| now.saturating_duration_since(*at) < ttl)
         {
-            return profile.clone();
+            return value.clone();
         }
         if st
             .failure
             .is_some_and(|at| now.saturating_duration_since(at) < ttl)
         {
-            return Default::default();
+            return fallback();
         }
         match compute() {
-            Ok(profile) => {
+            Ok(value) => {
                 st.failure = None;
-                st.success = Some((now, profile.clone()));
-                profile
+                st.success = Some((now, value.clone()));
+                value
             }
             Err(e) => {
                 st.success = None;
                 st.failure = Some(now);
                 tracing::warn!(
-                    "凭证观测画像聚合失败（按空处理，{}s 内不重试）: {e}",
+                    "{}聚合失败（按空处理，{}s 内不重试）: {e}",
+                    self.label,
                     ttl.as_secs()
                 );
-                Default::default()
+                fallback()
             }
         }
     }
 }
+
+/// T3 凭据观测画像缓存：30 天聚合按 60s TTL 复用。
+pub type CredentialProfileCache = TtlCache<aisafeguard_store::CredentialProfile>;
+/// T2 listener 产出缓存：7 天聚合按 60s TTL 复用（status 与 metrics 共用）。
+pub type ListenerStatsCache = TtlCache<ListenerStatsSnapshot>;
+
+/// 画像缓存 TTL：一个窗口内至多一次查库；持久故障至多一条 warn。
+const CREDENTIAL_PROFILE_TTL: Duration = Duration::from_secs(60);
+/// listener 产出缓存 TTL：status / metrics 轮询共用同一窗口。
+const LISTENER_STATS_TTL: Duration = Duration::from_secs(60);
 
 /// 引擎对外契约：GUI 与 REST API 都只调用这里的方法，
 /// 保证两条控制通道行为一致（0.2 远程控制台直接复用）。
@@ -227,6 +251,9 @@ pub struct EngineHandle {
     pub credentials: Arc<CredentialStore>,
     /// T3 凭据观测画像缓存：status() 的 30 天聚合按 60s TTL 复用（含失败负缓存）
     pub credential_profile_cache: CredentialProfileCache,
+    /// T2 listener 产出缓存：status() / metrics_snapshot() 的 7 天聚合按 60s
+    /// TTL 复用（同一份结果供两个端点，含失败负缓存）
+    pub listener_stats_cache: ListenerStatsCache,
     /// 多机印证引擎（0.6 F200）：协调者侧内存滑动窗；agent 侧闲置（不参与计算）。
     /// min_peers quorum 门控的数据源（0.4 的 fed_reporter_count 已随
     /// 「协调者不持久化节点事件」切换至此）
@@ -294,6 +321,111 @@ pub struct XdpStatus {
     pub flows: usize,
 }
 
+/// 7d 按 listener 的产出（自审 12-03 P2）：命中/凭据来自事件 listener；
+/// 封禁取 firewall_add 事件并按目标端口映射到监听器（任意端口/未映射端口/
+/// 来源级封禁/未配置 listener 归「其他」）。仅配置监听器按名统计，
+/// 运行期模板监听器与未配置名归「其他」。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ListenerStat {
+    pub name: String,
+    pub hits_7d: i64,
+    pub credentials_7d: i64,
+    /// 7d 新增封禁（firewall_add 事件按目标端口映射）；来源级封禁
+    /// （local_port 缺省/任意端口）计入「其他」是预期语义
+    pub blocks_7d: i64,
+}
+
+/// 未映射封禁/未配置 listener 的归集名：status 展示中文，metrics 标签用 other。
+const OTHER_LISTENER: &str = "其他";
+const OTHER_LISTENER_METRIC: &str = "other";
+
+/// status 与 metrics 共用的缓存值：逐 listener 统计 + 全局误报数。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ListenerStatsSnapshot {
+    pub stats: Vec<ListenerStat>,
+    pub fp_marks_7d: i64,
+}
+
+/// store 聚合 → 每 listener 一行：配置里的监听器总在结果里（无产出也保留
+/// 0 行）；listener 字段不在配置内的命中/凭据，与任意端口（NULL/0）、未映射
+/// 端口的封禁一起归「其他」（仅非零时追加）。模板监听器不按名统计（不进
+/// 配置监听器表，归「其他」）。
+fn build_listener_stats(
+    raw: ListenerOutput,
+    listeners: &[ListenerConfig],
+) -> (Vec<ListenerStat>, i64) {
+    // 防御性合并同名配置项：配置校验本应拒绝重名，这里保证即使绕过校验
+    // （测试/旧文件/未来写入路径）也不会产生两行同名、命中只落到第一行。
+    let mut stats: Vec<ListenerStat> = Vec::new();
+    for l in listeners {
+        if !stats.iter().any(|s| s.name == l.name) {
+            stats.push(ListenerStat {
+                name: l.name.clone(),
+                ..Default::default()
+            });
+        }
+    }
+    let mut other = ListenerStat {
+        name: OTHER_LISTENER.to_string(),
+        ..Default::default()
+    };
+    for (listener, hits, credentials) in raw.events {
+        match stats.iter_mut().find(|s| s.name == listener) {
+            Some(s) => {
+                s.hits_7d += hits;
+                s.credentials_7d += credentials;
+            }
+            None => {
+                other.hits_7d += hits;
+                other.credentials_7d += credentials;
+            }
+        }
+    }
+    for (port, blocks) in raw.blocks_by_port {
+        // 端口 0 = 任意端口（不能归属单一监听器）；未配置的端口同样归「其他」
+        let name = port
+            .filter(|p| *p != 0)
+            .and_then(|p| listeners.iter().find(|l| l.port == p))
+            .map(|l| l.name.clone());
+        match name.and_then(|n| stats.iter_mut().find(|s| s.name == n)) {
+            Some(s) => s.blocks_7d += blocks,
+            None => other.blocks_7d += blocks,
+        }
+    }
+    if other.hits_7d != 0 || other.credentials_7d != 0 || other.blocks_7d != 0 {
+        stats.push(other);
+    }
+    (stats, raw.fp_marks)
+}
+
+/// 失败兜底：配置监听器各 0 行，保持逐 listener 指标行集合稳定
+/// （不含「其他」行——无数据时成功路径也不追加）。
+fn empty_listener_snapshot(listeners: &[ListenerConfig]) -> ListenerStatsSnapshot {
+    ListenerStatsSnapshot {
+        stats: build_listener_stats(ListenerOutput::default(), listeners).0,
+        fp_marks_7d: 0,
+    }
+}
+
+/// ListenerStat → metrics 行；「其他」映射为 ASCII `other`（label 安全）。
+fn metric_listener_rows(stats: &[ListenerStat]) -> Vec<(String, u64, u64, u64)> {
+    stats
+        .iter()
+        .map(|s| {
+            (
+                if s.name == OTHER_LISTENER {
+                    OTHER_LISTENER_METRIC.to_string()
+                } else {
+                    s.name.clone()
+                },
+                s.hits_7d.max(0) as u64,
+                s.credentials_7d.max(0) as u64,
+                s.blocks_7d.max(0) as u64,
+            )
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub version: String,
@@ -330,6 +462,11 @@ pub struct StatusReport {
     /// 不接自动封禁也不生成建议
     #[serde(default)]
     pub credential_profile: aisafeguard_store::CredentialProfile,
+    /// T2 7d 按 listener 产出（命中/凭据/新增封禁）：封禁取 firewall_add
+    /// 事件并解析目标端口映射；任意端口/未映射/来源级封禁归「其他」——
+    /// 仅配置监听器按名统计，模板/未配置归其他。60s TTL（与凭证画像同机制）
+    #[serde(default)]
+    pub listener_stats: Vec<ListenerStat>,
     /// 情报订阅状态（订阅反馈：在库条数 + 上次拉取结果）
     pub intel: IntelStatus,
     /// P0-2：事件总线消费者 lag 累计丢失事件数（证据空窗可观测；重启清零）
@@ -378,6 +515,11 @@ pub struct MetricsSnapshot {
     pub data_dir_used_bytes: u64,
     pub data_dir_total_bytes: u64,
     pub data_dir_used_percent: u64,
+    /// 7d 误报标记数（fp_feedback 窗内行数）
+    pub fp_marks_7d: i64,
+    /// 逐监听器 7d 产出 (name, hits, credentials, blocks)，与 status 的
+    /// listener_stats 同源；「其他」name=other。来源级封禁（任意端口）归 other。
+    pub listener_stats: Vec<(String, u64, u64, u64)>,
     /// XDP 快速层已附加
     pub xdp_attached: bool,
 }
@@ -511,6 +653,8 @@ impl EngineHandle {
                 CREDENTIAL_PROFILE_TTL,
                 || self.credentials.profile(now_ts() - 30 * 86_400, 10),
             ),
+            // T2 listener 7d 产出：与 /api/metrics 共用同一 60s 聚合缓存
+            listener_stats: self.listener_stats_7d(&cfg.honeypot.listeners).stats,
             ai: AiStatus {
                 enabled: cfg.ai.enabled,
                 model: cfg.ai.model.clone(),
@@ -580,6 +724,28 @@ impl EngineHandle {
         }
     }
 
+    /// T2 7d listener 产出：按 60s TTL 复用；status 与 metrics 共用同一份结果。
+    /// 查询失败由缓存按空处理（负缓存，窗口内不重查），兜底仍用当前配置构造
+    /// 全 0 行快照——逐 listener 指标行集合不因故障整体消失。
+    fn listener_stats_7d(&self, listeners: &[ListenerConfig]) -> ListenerStatsSnapshot {
+        self.listener_stats_cache.get_with_fallback(
+            Instant::now(),
+            LISTENER_STATS_TTL,
+            || empty_listener_snapshot(listeners),
+            || self.compute_listener_stats_7d(now_ts() - 7 * 86_400, listeners),
+        )
+    }
+
+    fn compute_listener_stats_7d(
+        &self,
+        since: i64,
+        listeners: &[ListenerConfig],
+    ) -> Result<ListenerStatsSnapshot> {
+        let raw = self.store.listener_output_since(since)?;
+        let (stats, fp_marks_7d) = build_listener_stats(raw, listeners);
+        Ok(ListenerStatsSnapshot { stats, fp_marks_7d })
+    }
+
     /// XDP 快速层运行状态（G1/G3）：未附加 / 非 Linux / 未启用 → active=false。
     pub fn xdp_status(&self) -> XdpStatus {
         let cfg = self.config();
@@ -619,6 +785,8 @@ impl EngineHandle {
         // 数据目录水位（T2）：每次取样都是当前值；找不到分区时全 0（脚本解析
         // 不会因缺行/500 中断）
         let disk_usage = disk::usage(&cfg.data_dir());
+        // T2 listener 7d 产出：与 status() 共用同一 60s 缓存窗口
+        let listener_stats = self.listener_stats_7d(&cfg.honeypot.listeners);
         MetricsSnapshot {
             events_total,
             detections_total: self
@@ -674,6 +842,8 @@ impl EngineHandle {
             data_dir_used_bytes: disk_usage.used_bytes,
             data_dir_total_bytes: disk_usage.total_bytes,
             data_dir_used_percent: disk_usage.used_percent,
+            fp_marks_7d: listener_stats.fp_marks_7d,
+            listener_stats: metric_listener_rows(&listener_stats.stats),
             // XDP 快速层附加状态（与 xdp_status().active 同口径；未启用/非 Linux = false）
             xdp_attached: self.xdp.as_ref().is_some_and(|c| c.fast_active()),
         }
@@ -1405,6 +1575,7 @@ impl EngineHandle {
     pub fn apply_config_raw(&self, raw: &str) -> Result<Vec<String>> {
         let cfg: AppConfig =
             toml::from_str(raw).map_err(|e| Error::Config(format!("TOML 解析失败: {e}")))?;
+        cfg.validate()?;
         let doc: toml_edit::DocumentMut = raw
             .parse()
             .map_err(|e| Error::Config(format!("TOML 解析失败: {e}")))?;
@@ -3833,7 +4004,8 @@ mod tests {
                 credentials: Arc::new(
                     CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
                 ),
-                credential_profile_cache: CredentialProfileCache::default(),
+                credential_profile_cache: CredentialProfileCache::new("凭证观测画像"),
+                listener_stats_cache: ListenerStatsCache::new("listener 产出"),
                 corroboration: Arc::new(Mutex::new(
                     crate::corroboration::CorroborationEngine::default(),
                 )),
@@ -4002,7 +4174,8 @@ mod tests {
                 credentials: Arc::new(
                     CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
                 ),
-                credential_profile_cache: CredentialProfileCache::default(),
+                credential_profile_cache: CredentialProfileCache::new("凭证观测画像"),
+                listener_stats_cache: ListenerStatsCache::new("listener 产出"),
                 corroboration: Arc::new(Mutex::new(
                     crate::corroboration::CorroborationEngine::default(),
                 )),
@@ -4662,7 +4835,7 @@ mod tests {
     /// T3 缓存：TTL 内复用成功值，过期重查（边界语义：恰满 TTL 即过期）。
     #[test]
     fn credential_profile_cache_reuses_within_ttl() {
-        let cache = CredentialProfileCache::default();
+        let cache = CredentialProfileCache::new("凭证观测画像");
         let ttl = Duration::from_secs(60);
         let t0 = Instant::now();
         let calls = std::cell::Cell::new(0u32);
@@ -4691,7 +4864,7 @@ mod tests {
     /// 窗口过期后重试，成功即恢复并清除负缓存。
     #[test]
     fn credential_profile_cache_negative_caches_failure() {
-        let cache = CredentialProfileCache::default();
+        let cache = CredentialProfileCache::new("凭证观测画像");
         let ttl = Duration::from_secs(60);
         let t0 = Instant::now();
         let calls = std::cell::Cell::new(0u32);
@@ -4728,6 +4901,266 @@ mod tests {
             2
         );
         assert_eq!(calls.get(), 2);
+    }
+
+    /// T2 端口映射：配置监听器各一行（同名防御性合并）；任意端口（NULL/0）、
+    /// 未映射端口与未配置 listener 的命中/凭据统一归「其他」；metrics 行把
+    /// 「其他」映射为 ASCII other。
+    #[test]
+    fn listener_stats_maps_ports_and_falls_back_to_other() {
+        let listeners = vec![
+            ListenerConfig {
+                name: "rdp".into(),
+                port: 3389,
+                kind: "rdp".into(),
+                enabled: false,
+            },
+            ListenerConfig {
+                name: "ssh".into(),
+                port: 2222,
+                kind: "ssh".into(),
+                enabled: false,
+            },
+            // 重名防御：配置校验本应拒绝，仍不能产生两行同名
+            ListenerConfig {
+                name: "rdp".into(),
+                port: 13389,
+                kind: "rdp".into(),
+                enabled: false,
+            },
+        ];
+        let raw = ListenerOutput {
+            events: vec![
+                ("rdp".into(), 3, 1),
+                ("ssh".into(), 2, 0),
+                ("web".into(), 4, 2),  // 未配置 listener → 其他
+                (String::new(), 1, 0), // 空 listener → 其他
+            ],
+            blocks_by_port: vec![
+                (None, 2),        // 任意端口/来源级封禁 → 其他
+                (Some(0), 1),     // 0 = 任意端口 → 其他
+                (Some(3389), 5),  // rdp
+                (Some(13389), 7), // 重名配置的第二端口也并入 rdp
+                (Some(2222), 4),  // ssh
+                (Some(9999), 3),  // 未映射端口 → 其他
+            ],
+            fp_marks: 6,
+        };
+        let (stats, fp) = build_listener_stats(raw, &listeners);
+        assert_eq!(fp, 6);
+        assert_eq!(
+            stats,
+            vec![
+                ListenerStat {
+                    name: "rdp".into(),
+                    hits_7d: 3,
+                    credentials_7d: 1,
+                    blocks_7d: 12,
+                },
+                ListenerStat {
+                    name: "ssh".into(),
+                    hits_7d: 2,
+                    credentials_7d: 0,
+                    blocks_7d: 4,
+                },
+                ListenerStat {
+                    name: OTHER_LISTENER.into(),
+                    hits_7d: 5,
+                    credentials_7d: 2,
+                    blocks_7d: 6,
+                },
+            ]
+        );
+        assert_eq!(
+            metric_listener_rows(&stats),
+            vec![
+                ("rdp".into(), 3, 1, 12),
+                ("ssh".into(), 2, 0, 4),
+                ("other".into(), 5, 2, 6),
+            ],
+            "「其他」在 metrics 侧必须是 ASCII other"
+        );
+        // 无「其他」产出时不追加空行
+        let (stats, _) = build_listener_stats(ListenerOutput::default(), &listeners);
+        assert_eq!(
+            stats.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["rdp", "ssh"],
+            "空库只保留去重后的配置监听器行"
+        );
+    }
+
+    /// P3 失败兜底：聚合失败（含负缓存命中）时逐 listener 指标行不能整体
+    /// 消失——用当前配置构造全 0 行快照，序列集合与成功路径一致。
+    #[test]
+    fn listener_stats_cache_failure_keeps_zero_rows() {
+        let listeners = vec![
+            ListenerConfig {
+                name: "rdp".into(),
+                port: 3389,
+                kind: "rdp".into(),
+                enabled: false,
+            },
+            ListenerConfig {
+                name: "ssh".into(),
+                port: 2222,
+                kind: "ssh".into(),
+                enabled: false,
+            },
+        ];
+        let cache = ListenerStatsCache::new("listener 产出");
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0u32);
+        let fallback_calls = std::cell::Cell::new(0u32);
+        let failing = || -> Result<ListenerStatsSnapshot> {
+            calls.set(calls.get() + 1);
+            Err(Error::Store("boom".into()))
+        };
+        let fallback = || {
+            fallback_calls.set(fallback_calls.get() + 1);
+            empty_listener_snapshot(&listeners)
+        };
+
+        let got = cache.get_with_fallback(t0, ttl, fallback, failing);
+        assert_eq!(got.fp_marks_7d, 0);
+        assert_eq!(
+            got.stats
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rdp", "ssh"],
+            "故障兜底必须保留配置监听器行"
+        );
+        assert!(
+            got.stats
+                .iter()
+                .all(|s| s.hits_7d == 0 && s.credentials_7d == 0 && s.blocks_7d == 0),
+            "{:?}",
+            got.stats
+        );
+        assert_eq!(calls.get(), 1);
+
+        // 负缓存窗口内不重查，但仍返回同样的 0 行快照
+        let got2 = cache.get_with_fallback(t0 + Duration::from_secs(59), ttl, fallback, failing);
+        assert_eq!(got2, got);
+        assert_eq!(calls.get(), 1, "负缓存窗口内不得重查");
+        assert_eq!(fallback_calls.get(), 2, "负缓存命中也要返回兜底快照");
+    }
+
+    /// T2 listener 产出端到端：空库时配置监听器各一行全 0；status 与 metrics
+    /// 共用同一 60s 缓存——窗口内新写入不改变已缓存结果。
+    #[test]
+    fn listener_stats_status_metrics_empty_and_cached() {
+        let dir = std::env::temp_dir().join(format!("asg-listener-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        rt.block_on(async {
+            let bus = EventBus::new(16);
+            let cfg = AppConfig::default();
+            // 监听器全部关闭：登记端口但不 bind（映射只依赖配置表）
+            let mut honeypot_cfg = cfg.honeypot.clone();
+            for l in &mut honeypot_cfg.listeners {
+                l.enabled = false;
+            }
+            let eng = Arc::new(EngineHandle {
+                cfg: RwLock::new(cfg),
+                cfg_path: PathBuf::new(),
+                store: Arc::new(Store::open(&dir.join("aisafeguard.db")).expect("临时库")),
+                bus: bus.clone(),
+                firewall: aisafeguard_firewall::create_backend(),
+                detect: Arc::new(aisafeguard_detect::FreqEngine::new()),
+                capture: Arc::new(CaptureState::default()),
+                rules: Arc::new(RulesState::default()),
+                xdp: None,
+                rt: tokio::runtime::Handle::current(),
+                started: Instant::now(),
+                ai_running: Arc::new(AtomicBool::new(false)),
+                bus_lag_total: AtomicU64::new(0),
+                honeypot: aisafeguard_honeypot::start(&honeypot_cfg, bus.clone(), &dir),
+                local_accounts: Arc::new(RwLock::new(std::collections::HashSet::new())),
+                credentials: Arc::new(
+                    CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
+                ),
+                credential_profile_cache: CredentialProfileCache::new("凭证观测画像"),
+                listener_stats_cache: ListenerStatsCache::new("listener 产出"),
+                corroboration: Arc::new(Mutex::new(
+                    crate::corroboration::CorroborationEngine::default(),
+                )),
+                fed_stats: Some(Arc::new(crate::fed::FedStats::default())),
+                token: String::new(),
+                version: "test",
+            });
+
+            let names: Vec<String> = eng
+                .config()
+                .honeypot
+                .listeners
+                .iter()
+                .map(|l| l.name.clone())
+                .collect();
+            let st = eng.status();
+            assert_eq!(
+                st.listener_stats
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect::<Vec<_>>(),
+                names,
+                "配置监听器各一行"
+            );
+            assert!(
+                st.listener_stats
+                    .iter()
+                    .all(|s| s.hits_7d == 0 && s.credentials_7d == 0 && s.blocks_7d == 0),
+                "空库全 0: {:?}",
+                st.listener_stats
+            );
+
+            let m = eng.metrics_snapshot();
+            assert_eq!(m.fp_marks_7d, 0);
+            assert_eq!(m.listener_stats.len(), names.len());
+            assert!(
+                m.listener_stats
+                    .iter()
+                    .all(|(_, h, c, b)| *h == 0 && *c == 0 && *b == 0),
+                "空库全 0: {:?}",
+                m.listener_stats
+            );
+
+            // 窗口内新增命中和端口 2222 的封禁：60s TTL 内仍返回旧结果
+            eng.store
+                .insert_event(&SecurityEvent::HoneypotHit {
+                    ts: now_ts(),
+                    listener: "ssh".into(),
+                    kind: "ssh".into(),
+                    port: 2222,
+                    remote_ip: "203.0.113.9".into(),
+                    remote_port: 5555,
+                    summary: "hit".into(),
+                    payload: String::new(),
+                    http_hint: None,
+                    interaction: None,
+                })
+                .unwrap();
+            eng.store
+                .insert_event(&SecurityEvent::FirewallRuleAdded {
+                    ts: now_ts(),
+                    name: "blk-ssh-2222".into(),
+                    detail: "封禁 入站 ANY 源 203.0.113.9 目标端口 2222".into(),
+                    origin: "engine".into(),
+                })
+                .unwrap();
+            let m2 = eng.metrics_snapshot();
+            assert_eq!(
+                m2.listener_stats, m.listener_stats,
+                "60s 窗口内不得重查（新命中/封禁不出现）"
+            );
+            assert_eq!(m2.fp_marks_7d, 0);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// T6 回归（回扫饥饿）：pending 超过单页（200）时游标翻页必须扫到全部，
@@ -4773,7 +5206,8 @@ mod tests {
                 credentials: Arc::new(
                     CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
                 ),
-                credential_profile_cache: CredentialProfileCache::default(),
+                credential_profile_cache: CredentialProfileCache::new("凭证观测画像"),
+                listener_stats_cache: ListenerStatsCache::new("listener 产出"),
                 corroboration: Arc::new(Mutex::new(
                     crate::corroboration::CorroborationEngine::default(),
                 )),

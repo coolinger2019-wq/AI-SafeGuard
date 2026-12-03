@@ -161,6 +161,22 @@ pub struct ValueMetrics {
     pub auto_blocks_ai: i64,
 }
 
+/// 7d 按 listener 的产出聚合（自审 12-03 P2：蜜罐 2.07 万命中、2.4% 转提案，
+/// 但没有 listener 维度产出统计）。事件侧按 listener 分组；封禁侧取
+/// `kind='firewall_add'` 事件并从 summary 解析目标端口——存活规则表只保留
+/// 当前规则，7d 新增会被到期解封抹掉，无法还原产出；误报标记是全局窗内行数。
+/// 类型名沿用 ListenerOutput；engine/status 对外字段统一叫 `listener_stats`。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ListenerOutput {
+    /// (listener, honeypot_hit 数, credential_observed 数)，按 listener 名升序
+    pub events: Vec<(String, i64, i64)>,
+    /// (目标端口, 新增封禁数)，按端口升序；None = 来源级封禁（local_port
+    /// 缺省/任意端口）——计入「其他」是预期语义，不归属任何单一监听器
+    pub blocks_by_port: Vec<(Option<u16>, i64)>,
+    /// 窗内误报标记数（fp_feedback.last_ts >= since 的行数）
+    pub fp_marks: i64,
+}
+
 /// F802 转化漏斗（评审 #42/#5：hit→detection→proposal→applied 各级计数 +
 /// 按监听器命中分布——定位零转化面）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1643,6 +1659,160 @@ mod tests {
 
         let filtered = store.recent_events(10, Some("203.0.113.7")).unwrap();
         assert_eq!(filtered.len(), 2);
+    }
+
+    /// T2 listener 产出聚合：事件按 listener 分组、封禁取 firewall_add 事件
+    /// summary 的目标端口、误报标记取窗内行数；`ts == since` 边界包含，
+    /// 非目标 kind 不混入，规则到期删除后封禁仍计数（事件源语义），空库全 0。
+    #[test]
+    fn listener_output_since_aggregates_7d() {
+        let store = tmp_store("listener-output");
+        let now = aisafeguard_core::now_ts();
+        let since = now - 7 * 86400;
+        assert_eq!(
+            store.listener_output_since(since).unwrap(),
+            ListenerOutput::default(),
+            "空库必须全 0"
+        );
+
+        let hit = |listener: &str, ts: i64| {
+            store
+                .insert_event(&SecurityEvent::HoneypotHit {
+                    ts,
+                    listener: listener.into(),
+                    kind: listener.into(),
+                    port: 2222,
+                    remote_ip: "203.0.113.7".into(),
+                    remote_port: 40001,
+                    summary: "probe".into(),
+                    payload: String::new(),
+                    http_hint: None,
+                    interaction: None,
+                })
+                .unwrap();
+        };
+        hit("ssh", since); // 恰在窗口边界：ts >= since 必须计入
+        hit("ssh", now);
+        hit("rdp", now);
+        hit("http", since - 1); // 窗口外，不计
+        store
+            .insert_event(&SecurityEvent::CredentialObserved {
+                ts: now,
+                listener: "ssh".into(),
+                kind: "ssh".into(),
+                port: 2222,
+                remote_ip: "203.0.113.7".into(),
+                remote_port: 40002,
+                username: "root".into(),
+                pass_hash: None,
+            })
+            .unwrap();
+        // 非目标 kind：即使 detection 行携带 listener 也不进命中分组
+        store
+            .insert_event(&SecurityEvent::Detection {
+                ts: now,
+                kind: "scan".into(),
+                src_ip: "198.51.100.9".into(),
+                confidence: "medium".into(),
+                severity: "medium".into(),
+                evidence: "e".into(),
+                rule_id: None,
+                http_hint: None,
+                tls_fingerprint: None,
+                tls_ja4: None,
+            })
+            .unwrap();
+        store
+            .insert_event(&SecurityEvent::engine("warn", "非目标 kind"))
+            .unwrap();
+        store
+            .insert_event(&SecurityEvent::FirewallRuleRemoved {
+                ts: now,
+                name: "removed".into(),
+            })
+            .unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE events SET listener = 'ssh' WHERE kind = 'detection'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let fw_add = |name: &str, detail: &str, ts: i64| {
+            store
+                .insert_event(&SecurityEvent::FirewallRuleAdded {
+                    ts,
+                    name: name.into(),
+                    detail: detail.into(),
+                    origin: "engine".into(),
+                })
+                .unwrap();
+        };
+        fw_add(
+            "blk-ssh-a",
+            "封禁 入站 ANY 源 203.0.113.7 目标端口 2222",
+            since,
+        );
+        fw_add(
+            "blk-ssh-b",
+            "封禁 入站 ANY 源 203.0.113.7 目标端口 2222",
+            now,
+        );
+        fw_add("blk-any", "封禁 入站 ANY 源 203.0.113.8 目标端口 任意", now);
+        fw_add("blk-bad", "历史文案（无目标端口）", now);
+        fw_add(
+            "blk-over",
+            "封禁 入站 ANY 源 203.0.113.8 目标端口 999999",
+            now,
+        );
+        fw_add(
+            "blk-old",
+            "封禁 入站 ANY 源 203.0.113.8 目标端口 3389",
+            since - 1,
+        );
+        // 规则到期/手动删除后，封禁事件必须仍被计数（rules 表只剩存活规则）
+        fw_add("blk-del", "封禁 入站 ANY 源 203.0.113.8 目标端口 3389", now);
+        let doomed = store
+            .insert_rule(
+                "blk-del",
+                "in",
+                "any",
+                "203.0.113.8",
+                Some(3389),
+                "engine",
+                "",
+                "",
+                None,
+            )
+            .unwrap();
+        store.delete_rule(doomed.id).unwrap();
+        assert_eq!(store.count_rules().unwrap(), 0, "规则行已删");
+
+        store
+            .insert_fp_feedback("198.51.100.1", now, "", None)
+            .unwrap();
+        store
+            .insert_fp_feedback("198.51.100.2", now, "", Some(2222))
+            .unwrap();
+        store
+            .insert_fp_feedback("198.51.100.3", since - 1, "", None)
+            .unwrap();
+
+        let out = store.listener_output_since(since).unwrap();
+        assert_eq!(
+            out.events,
+            vec![("rdp".to_string(), 1, 0), ("ssh".to_string(), 2, 1)],
+            "按 listener 分组；边界含入、窗口外与非目标 kind 不计"
+        );
+        // BTreeMap 的 Option 序：None < Some(2222) < Some(3389)
+        assert_eq!(
+            out.blocks_by_port,
+            vec![(None, 3), (Some(2222), 2), (Some(3389), 1)],
+            "firewall_add 按 summary 端口分组；任意/解析失败归 None；旧事件与删规则不影响"
+        );
+        assert_eq!(out.fp_marks, 2, "误报标记取窗内行数");
     }
 
     #[test]

@@ -1361,7 +1361,8 @@ fn assemble_engine(cfg: AppConfig, cfg_path: PathBuf) -> anyhow::Result<EngineBu
         honeypot,
         local_accounts: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         credentials,
-        credential_profile_cache: engine::CredentialProfileCache::default(),
+        credential_profile_cache: engine::CredentialProfileCache::new("凭证观测画像"),
+        listener_stats_cache: engine::ListenerStatsCache::new("listener 产出"),
         corroboration: Arc::new(std::sync::Mutex::new(
             corroboration::CorroborationEngine::default(),
         )),
