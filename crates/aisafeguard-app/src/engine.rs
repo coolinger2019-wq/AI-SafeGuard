@@ -2995,30 +2995,14 @@ async fn run_analysis(eng: &Arc<EngineHandle>) {
                         }
                     }
                 }
-                // 存量建议回扫（F793 补全）：策略开启/阈值调整后，pending 的 block 类
-                // 建议按当前门控补处理——证据（24h 窗）已老化的自然留在 pending，
-                // 攻击者仍在活动的被补上。观察类只等人工「确认封禁」，fed:* 组织
-                // 建议走自身四关管线，均不在此列。
+                // 存量建议回扫（F793 补全，T6 游标翻页）：策略开启/阈值调整后，
+                // pending 的 block 类建议按当前门控补处理——证据（24h 窗）已老化的
+                // 自然留在 pending，攻击者仍在活动的被补上。观察类只等人工「确认
+                // 封禁」，fed:* 组织建议走自身四关管线，均不在此列。
                 let mut rescan_applied = 0i64;
-                if cfg.ai.auto_apply
-                    && let Ok(pending) = eng.store.list_proposals(Some("pending"), 200)
-                {
-                    for row in pending {
-                        if row.action != "block" || row.model.starts_with("fed:") {
-                            continue;
-                        }
-                        if auto_apply_policy_ok(
-                            eng,
-                            &cfg,
-                            &row.action,
-                            &row.severity,
-                            &row.remote_ip,
-                            row.local_port,
-                        ) && eng.apply_proposal_auto(row.id).is_ok()
-                        {
-                            rescan_applied += 1;
-                        }
-                    }
+                if cfg.ai.auto_apply {
+                    let (_, applied) = rescan_pending_proposals(eng, &cfg);
+                    rescan_applied = applied;
                 }
                 let mut summary = format!("分析完成：生成 {created} 条建议");
                 if auto_applied > 0 {
@@ -3058,6 +3042,80 @@ async fn run_analysis(eng: &Arc<EngineHandle>) {
         },
         Err(e) => analysis_failed(eng, &cfg.ai.model, &e.to_string()),
     }
+}
+
+/// 存量回扫单页条数 / 防呆页数上限：100 页 × 200 条 = 2 万条 pending，正常
+/// 量级远低于此。达到上限说明数据异常（如 pending 只增不减）——打 warn 结束
+/// 本轮，之后不再处理，持续超限需人工排查，避免单轮分析无限占用。
+const RESCAN_PAGE_SIZE: u32 = 200;
+const RESCAN_MAX_PAGES: usize = 100;
+
+/// 存量建议回扫（F793 补全，T6 修饥饿）：pending 的 block 类建议按当前门控
+/// 补处理，规则同新鲜建议。游标翻页（id < 上一页末条）而非固定 LIMIT——固定
+/// 截断只能看到最新的 200 条，pending 更多时最老的一批永远扫不到。返回
+/// (扫描条数, 补应用条数)。
+fn rescan_pending_proposals(eng: &EngineHandle, cfg: &AppConfig) -> (usize, i64) {
+    let mut scanned = 0usize;
+    let mut applied = 0i64;
+    let mut before: Option<i64> = None;
+    let mut pages = 0usize;
+    loop {
+        let page = match eng
+            .store
+            .list_proposals_before(Some("pending"), before, RESCAN_PAGE_SIZE)
+        {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!("存量回扫查询失败: {e}");
+                break;
+            }
+        };
+        let Some(last_id) = page.last().map(|r| r.id) else {
+            break; // 空页：翻完
+        };
+        let full_page = page.len() == RESCAN_PAGE_SIZE as usize;
+        pages += 1;
+        scanned += page.len();
+        for row in page {
+            if row.action != "block" || row.model.starts_with("fed:") {
+                continue;
+            }
+            if auto_apply_policy_ok(
+                eng,
+                cfg,
+                &row.action,
+                &row.severity,
+                &row.remote_ip,
+                row.local_port,
+            ) && eng.apply_proposal_auto(row.id).is_ok()
+            {
+                applied += 1;
+            }
+        }
+        if pages >= RESCAN_MAX_PAGES {
+            // 判定真截断：最后一页取满，且游标下确实还有 pending（1 条探针）。
+            // 恰好 2 万条（第 100 页取满但已扫完）不误报。
+            let more = full_page
+                && match eng
+                    .store
+                    .list_proposals_before(Some("pending"), Some(last_id), 1)
+                {
+                    Ok(rows) => !rows.is_empty(),
+                    Err(_) => true,
+                };
+            if more {
+                tracing::warn!(
+                    "存量建议回扫达到防呆上限 {RESCAN_MAX_PAGES} 页（已扫 {scanned} 条），本轮不再处理，持续超限需人工排查"
+                );
+            }
+            break;
+        }
+        before = Some(last_id);
+    }
+    if scanned > 0 {
+        tracing::debug!("存量建议回扫：扫描 {scanned} 条，补应用 {applied} 条");
+    }
+    (scanned, applied)
 }
 
 /// auto_apply 全套政策判定（新鲜建议与存量回扫共用，F793 补全）：只作用于
@@ -4670,5 +4728,136 @@ mod tests {
             2
         );
         assert_eq!(calls.get(), 2);
+    }
+
+    /// T6 回归（回扫饥饿）：pending 超过单页（200）时游标翻页必须扫到全部，
+    /// 最老的一批不再被 `ORDER BY id DESC LIMIT 200` 永久跳过。防火墙注入
+    /// MockFirewall：任何真实封禁都可在测试里断死。低严重度建议过不了门控；
+    /// 另插一条 fed:* 高严重度带证据建议，锁死「组织建议不自动应用」红线。
+    #[test]
+    fn rescan_pending_proposals_covers_more_than_one_page() {
+        let dir = std::env::temp_dir().join(format!("asg-rescan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        rt.block_on(async {
+            let bus = EventBus::new(16);
+            let fw = Arc::new(MockFirewall::default());
+            let eng = Arc::new(EngineHandle {
+                cfg: RwLock::new(AppConfig::default()),
+                cfg_path: PathBuf::new(),
+                store: Arc::new(Store::open(&dir.join("aisafeguard.db")).expect("临时库")),
+                bus: bus.clone(),
+                firewall: fw.clone(),
+                detect: Arc::new(aisafeguard_detect::FreqEngine::new()),
+                capture: Arc::new(CaptureState::default()),
+                rules: Arc::new(RulesState::default()),
+                xdp: None,
+                rt: tokio::runtime::Handle::current(),
+                started: Instant::now(),
+                ai_running: Arc::new(AtomicBool::new(false)),
+                bus_lag_total: AtomicU64::new(0),
+                honeypot: aisafeguard_honeypot::start(
+                    &aisafeguard_core::config::HoneypotConfig {
+                        enabled: false,
+                        listeners: Vec::new(),
+                        ..Default::default()
+                    },
+                    bus.clone(),
+                    &dir,
+                ),
+                local_accounts: Arc::new(RwLock::new(std::collections::HashSet::new())),
+                credentials: Arc::new(
+                    CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
+                ),
+                credential_profile_cache: CredentialProfileCache::default(),
+                corroboration: Arc::new(Mutex::new(
+                    crate::corroboration::CorroborationEngine::default(),
+                )),
+                fed_stats: Some(Arc::new(crate::fed::FedStats::default())),
+                token: String::new(),
+                version: "test",
+            });
+            {
+                // 显式口径，不依赖默认值：只自动应用 high 及以上
+                let mut cfg = eng.cfg.write().expect("配置锁");
+                cfg.ai.auto_apply = true;
+                cfg.ai.auto_apply_min_severity = "high".into();
+            }
+
+            for i in 0..205 {
+                eng.store
+                    .insert_proposal(
+                        "ai",
+                        "block",
+                        "low",
+                        "in",
+                        "tcp",
+                        &format!("198.51.100.{}", i % 250 + 1),
+                        None,
+                        None,
+                        "r",
+                        "a",
+                        "",
+                        "",
+                        "",
+                    )
+                    .unwrap();
+            }
+            // fed:* 组织建议：高严重度 + 检测证据齐备——若 fed 排除红线回归，
+            // 门控会放行并落规则（MockFirewall 可观测）。
+            let fed_ip = "198.51.100.250";
+            eng.store
+                .insert_event(&SecurityEvent::Detection {
+                    ts: now_ts(),
+                    kind: "scan".into(),
+                    src_ip: fed_ip.into(),
+                    confidence: "high".into(),
+                    severity: "high".into(),
+                    evidence: "T6 回扫测试证据".into(),
+                    rule_id: None,
+                    http_hint: None,
+                    tls_fingerprint: None,
+                    tls_ja4: None,
+                })
+                .unwrap();
+            let fed_id = eng
+                .store
+                .insert_proposal(
+                    "fed:org", "block", "high", "in", "tcp", fed_ip, None, None, "r", "a", "", "",
+                    "",
+                )
+                .unwrap();
+
+            let cfg = eng.config();
+            let (scanned, applied) = rescan_pending_proposals(&eng, &cfg);
+            assert_eq!(
+                scanned, 206,
+                "游标翻页须覆盖全部 pending（固定 LIMIT 200 会漏掉最老 6 条）"
+            );
+            assert_eq!(applied, 0, "低严重度被门控拒绝；fed 建议被红线排除");
+            assert_eq!(
+                eng.store.count_proposals("pending").unwrap(),
+                206,
+                "未应用的提议原样留在 pending"
+            );
+            assert_eq!(
+                eng.store
+                    .get_proposal(fed_id)
+                    .unwrap()
+                    .expect("建议存在")
+                    .status,
+                "pending",
+                "fed:* 组织建议永不自动应用"
+            );
+            assert!(
+                fw.added.lock().expect("mock 锁").is_empty(),
+                "回扫不得落任何真实封禁"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

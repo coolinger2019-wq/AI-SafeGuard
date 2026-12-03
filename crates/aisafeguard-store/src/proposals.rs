@@ -4,6 +4,33 @@ use crate::{ProposalRow, Store};
 use aisafeguard_core::error::{Error, Result};
 use rusqlite::params;
 
+/// proposals 表列清单（canonical 顺序）：所有 SELECT 统一拼它，列序必须与
+/// proposal_row 的索引一致。
+const PROPOSAL_COLS: &str = "id, created_ts, model, action, severity, direction, protocol, remote_ip, local_port, reason, status, applied_rule_id, analysis, ttl_secs, rule_name, tune_param, tune_value";
+
+/// proposals 表的统一行映射：列序与 PROPOSAL_COLS 一致。
+fn proposal_row(r: &rusqlite::Row<'_>) -> std::result::Result<ProposalRow, rusqlite::Error> {
+    Ok(ProposalRow {
+        id: r.get(0)?,
+        created_ts: r.get(1)?,
+        model: r.get(2)?,
+        action: r.get(3)?,
+        severity: r.get(4)?,
+        direction: r.get(5)?,
+        protocol: r.get(6)?,
+        remote_ip: r.get(7)?,
+        local_port: r.get(8)?,
+        reason: r.get(9)?,
+        status: r.get(10)?,
+        applied_rule_id: r.get(11)?,
+        analysis: r.get(12)?,
+        ttl_secs: r.get(13)?,
+        rule_name: r.get(14)?,
+        tune_param: r.get(15)?,
+        tune_value: r.get(16)?,
+    })
+}
+
 impl Store {
     // ---------- AI 建议 ----------
 
@@ -105,38 +132,48 @@ impl Store {
     pub fn list_proposals(&self, status: Option<&str>, limit: u32) -> Result<Vec<ProposalRow>> {
         let conn = self.lock()?;
         let sql = match status {
-            Some(_) => {
-                "SELECT id, created_ts, model, action, severity, direction, protocol, remote_ip, local_port, reason, status, applied_rule_id, analysis, ttl_secs, rule_name, tune_param, tune_value
-                 FROM proposals WHERE status = ?1 ORDER BY id DESC LIMIT ?2"
-            }
-            None => {
-                "SELECT id, created_ts, model, action, severity, direction, protocol, remote_ip, local_port, reason, status, applied_rule_id, analysis, ttl_secs, rule_name, tune_param, tune_value
-                 FROM proposals ORDER BY id DESC LIMIT ?2"
-            }
+            Some(_) => format!(
+                "SELECT {PROPOSAL_COLS} FROM proposals WHERE status = ?1 ORDER BY id DESC LIMIT ?2"
+            ),
+            None => format!("SELECT {PROPOSAL_COLS} FROM proposals ORDER BY id DESC LIMIT ?2"),
         };
-        let mut stmt = conn.prepare(sql).map_err(|e| Error::Store(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| Error::Store(e.to_string()))?;
         let rows = stmt
-            .query_map(params![status, limit], |r| {
-                Ok(ProposalRow {
-                    id: r.get(0)?,
-                    created_ts: r.get(1)?,
-                    model: r.get(2)?,
-                    action: r.get(3)?,
-                    severity: r.get(4)?,
-                    direction: r.get(5)?,
-                    protocol: r.get(6)?,
-                    remote_ip: r.get(7)?,
-                    local_port: r.get(8)?,
-                    reason: r.get(9)?,
-                    status: r.get(10)?,
-                    applied_rule_id: r.get(11)?,
-                    analysis: r.get(12)?,
-                    ttl_secs: r.get(13)?,
-                    rule_name: r.get(14)?,
-                    tune_param: r.get(15)?,
-                    tune_value: r.get(16)?,
-                })
-            })
+            .query_map(params![status, limit], proposal_row)
+            .map_err(|e| Error::Store(e.to_string()))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Store(e.to_string()))
+    }
+
+    /// 游标翻页查询（T6）：`id < before_id` 按 id 降序取一页，before_id=None
+    /// 为第一页。存量回扫用——固定 `LIMIT` 的 list_proposals 只能看到最新的
+    /// 一批，pending 超过页大小时最老的永远扫不到（饥饿）。
+    pub fn list_proposals_before(
+        &self,
+        status: Option<&str>,
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<ProposalRow>> {
+        let conn = self.lock()?;
+        let sql = match status {
+            Some(_) => format!(
+                "SELECT {PROPOSAL_COLS} FROM proposals
+                 WHERE status = ?1 AND (?2 IS NULL OR id < ?2)
+                 ORDER BY id DESC LIMIT ?3"
+            ),
+            None => format!(
+                "SELECT {PROPOSAL_COLS} FROM proposals
+                 WHERE (?2 IS NULL OR id < ?2)
+                 ORDER BY id DESC LIMIT ?3"
+            ),
+        };
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![status, before_id, limit], proposal_row)
             .map_err(|e| Error::Store(e.to_string()))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| Error::Store(e.to_string()))
@@ -145,34 +182,12 @@ impl Store {
     pub fn get_proposal(&self, id: i64) -> Result<Option<ProposalRow>> {
         // 直查：list_proposals(None, 1000) 只回最新 1000 条，老建议会「凭空消失」
         let conn = self.lock()?;
+        let sql = format!("SELECT {PROPOSAL_COLS} FROM proposals WHERE id = ?1");
         let mut stmt = conn
-            .prepare(
-                "SELECT id, created_ts, model, severity, action, direction, protocol, remote_ip, local_port, reason, status, applied_rule_id, analysis, ttl_secs, rule_name, tune_param, tune_value
-                 FROM proposals WHERE id = ?1",
-            )
+            .prepare(&sql)
             .map_err(|e| Error::Store(e.to_string()))?;
         let mut rows = stmt
-            .query_map(params![id], |r| {
-                Ok(ProposalRow {
-                    id: r.get(0)?,
-                    created_ts: r.get(1)?,
-                    model: r.get(2)?,
-                    severity: r.get(3)?,
-                    action: r.get(4)?,
-                    direction: r.get(5)?,
-                    protocol: r.get(6)?,
-                    remote_ip: r.get(7)?,
-                    local_port: r.get(8)?,
-                    reason: r.get(9)?,
-                    status: r.get(10)?,
-                    applied_rule_id: r.get(11)?,
-                    analysis: r.get(12)?,
-                    ttl_secs: r.get(13)?,
-                    rule_name: r.get(14)?,
-                    tune_param: r.get(15)?,
-                    tune_value: r.get(16)?,
-                })
-            })
+            .query_map(params![id], proposal_row)
             .map_err(|e| Error::Store(e.to_string()))?;
         match rows.next() {
             Some(row) => row.map(Some).map_err(|e| Error::Store(e.to_string())),
@@ -222,34 +237,15 @@ impl Store {
     pub fn sample_recent_applied(&self, n: u32, since: i64) -> Result<Vec<ProposalRow>> {
         let now = aisafeguard_core::now_ts();
         let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {PROPOSAL_COLS} FROM proposals
+             WHERE status = 'applied' AND created_ts >= ?1 ORDER BY RANDOM() LIMIT ?2"
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT id, created_ts, model, action, severity, direction, protocol, remote_ip, local_port, reason, status, applied_rule_id, analysis, ttl_secs, rule_name, tune_param, tune_value
-                 FROM proposals WHERE status = 'applied' AND created_ts >= ?1 ORDER BY RANDOM() LIMIT ?2",
-            )
+            .prepare(&sql)
             .map_err(|e| Error::Store(e.to_string()))?;
         let rows = stmt
-            .query_map(params![now - since, n], |r| {
-                Ok(ProposalRow {
-                    id: r.get(0)?,
-                    created_ts: r.get(1)?,
-                    model: r.get(2)?,
-                    action: r.get(3)?,
-                    severity: r.get(4)?,
-                    direction: r.get(5)?,
-                    protocol: r.get(6)?,
-                    remote_ip: r.get(7)?,
-                    local_port: r.get(8)?,
-                    reason: r.get(9)?,
-                    status: r.get(10)?,
-                    applied_rule_id: r.get(11)?,
-                    analysis: r.get(12)?,
-                    ttl_secs: r.get(13)?,
-                    rule_name: r.get(14)?,
-                    tune_param: r.get(15)?,
-                    tune_value: r.get(16)?,
-                })
-            })
+            .query_map(params![now - since, n], proposal_row)
             .map_err(|e| Error::Store(e.to_string()))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| Error::Store(e.to_string()))?;

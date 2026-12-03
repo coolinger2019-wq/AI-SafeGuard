@@ -1208,6 +1208,115 @@ mod tests {
         assert!(rows.iter().any(|r| r.id == id));
     }
 
+    /// T6 回归（回扫饥饿）：pending 超过单页时，游标翻页必须无重复、无遗漏
+    /// 地取回全部（旧的固定 LIMIT 只能看到最新一批，最老的永久饿死）。
+    #[test]
+    fn list_proposals_before_paginates_without_gaps() {
+        let store = tmp_store("proposals-before");
+        let mut inserted = Vec::new();
+        for i in 0..5 {
+            inserted.push(
+                store
+                    .insert_proposal(
+                        "ai",
+                        "block",
+                        "high",
+                        "in",
+                        "tcp",
+                        &format!("203.0.113.{}", i + 1),
+                        None,
+                        None,
+                        "r",
+                        "a",
+                        "",
+                        "",
+                        "",
+                    )
+                    .unwrap(),
+            );
+        }
+        // 第一页：before_id=None 从最新开始，id 降序
+        let first = store
+            .list_proposals_before(Some("pending"), None, 2)
+            .unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].id, inserted[4], "最新一条排在页首");
+        assert_eq!(first[1].id, inserted[3]);
+
+        // 游标翻页直到空页：limit=2 取 5 条 → 3 页（2+2+1）。迭代上限防呆：
+        // 游标回归（如误用 id <= 或忘了推进）会让循环永不空页，测试必须失败
+        // 而不是挂死。
+        let mut all = Vec::new();
+        let mut before = None;
+        let mut pages = 0;
+        let mut saw_empty = false;
+        for _ in 0..10 {
+            let page = store
+                .list_proposals_before(Some("pending"), before, 2)
+                .unwrap();
+            if page.is_empty() {
+                saw_empty = true;
+                break;
+            }
+            pages += 1;
+            assert!(page.len() <= 2, "单页不超过 limit");
+            assert!(
+                page.windows(2).all(|w| w[0].id > w[1].id),
+                "页内 id 必须严格降序: {page:?}",
+                page = page.iter().map(|r| r.id).collect::<Vec<_>>()
+            );
+            before = page.last().map(|r| r.id);
+            all.extend(page.iter().map(|r| r.id));
+        }
+        assert!(saw_empty, "10 次迭代内必须遇到空页（游标未推进/回归）");
+        assert_eq!(pages, 3);
+        assert_eq!(all.len(), 5, "跨页取回全部 5 条");
+        let mut expected = inserted.clone();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(all, expected, "全局严格降序、无重复、无遗漏");
+
+        // before_id 语义：严格小于游标；小于最小 id 时为空页
+        let older = store
+            .list_proposals_before(Some("pending"), Some(inserted[2]), 10)
+            .unwrap();
+        assert_eq!(older.len(), 2);
+        assert!(older.iter().all(|r| r.id < inserted[2]));
+        assert!(
+            store
+                .list_proposals_before(Some("pending"), Some(inserted[0]), 10)
+                .unwrap()
+                .is_empty(),
+            "游标小于最小 id：无更老的行"
+        );
+
+        // status=None 时游标语义一致，且可见其他状态的行
+        assert!(
+            store
+                .set_proposal_status_if(inserted[4], "pending", "dismissed", None)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .list_proposals_before(Some("pending"), None, 10)
+                .unwrap()
+                .len(),
+            4,
+            "status 过滤生效"
+        );
+        assert_eq!(
+            store.list_proposals_before(None, None, 10).unwrap().len(),
+            5,
+            "status=None 不过滤"
+        );
+        assert_eq!(
+            store
+                .list_proposals_before(None, Some(inserted[0]), 10)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
     /// H200 验收（API 全字段扫描）：事件 API 的任何行都不携带口令明文或
     /// 凭证哈希——CredentialObserved 事件行只有用户名，pass_hash 刻意丢弃。
     #[test]
