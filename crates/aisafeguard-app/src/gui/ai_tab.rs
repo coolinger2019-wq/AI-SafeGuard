@@ -324,8 +324,10 @@ impl AisafeApp {
                                 self.mark_fp(&ip);
                             }
                             if ui.button(t("忽略", "Ignore")).clicked() {
-                                let _ = self.eng.dismiss_proposal(pid);
-                                self.refresh_cache();
+                                // T3：驳回必须填原因；弹窗内可选「标记误报」
+                                self.ai_dismiss_id = Some(pid);
+                                self.ai_dismiss_reason.clear();
+                                self.ai_dismiss_fp = false;
                             }
                         });
                     });
@@ -503,6 +505,115 @@ impl AisafeApp {
                 );
                 ui.label(RichText::new(&r.summary).size(type_scale::CAPTION));
             });
+        }
+
+        // T3 驳回弹窗：原因必填（空则确认禁用）+ 可选「标记误报」。
+        // 现有独立「误报」按钮保持原语义（按 IP 抑制，不绑定某条建议）。
+        if let Some(id) = self.ai_dismiss_id {
+            // 无来源 IP 的建议（调参/转正类）不能标误报：隐藏勾选并强制 fp=false
+            let has_ip = self
+                .cache
+                .proposals
+                .iter()
+                .any(|p| p.id == id && !p.remote_ip.trim().is_empty());
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Modal::new(egui::Id::unique("dismiss-proposal")).show(ui.ctx(), |ui| {
+                ui.label(
+                    RichText::new(format!("{} #{}", t("驳回建议", "Dismiss Proposal"), id))
+                        .size(type_scale::TITLE)
+                        .strong(),
+                );
+                ui.add_space(space::S);
+                ui.label(body_text(t(
+                    "驳回原因会落库（审计与误报学习用），必填。",
+                    "The reason is stored (audit & FP learning) and required.",
+                )));
+                ui.add_space(space::S);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.ai_dismiss_reason)
+                        .hint_text(t(
+                            "例如：内部扫描器，不是攻击",
+                            "e.g. internal scanner, not an attack",
+                        ))
+                        .desired_width(360.0)
+                        .desired_rows(2),
+                );
+                if has_ip {
+                    ui.add_space(space::XS);
+                    ui.checkbox(
+                        &mut self.ai_dismiss_fp,
+                        t(
+                            "同时标记为误报（解封该来源的自动规则并抑制自动封禁）",
+                            "Also mark as false positive (unban the source's auto rules and suppress auto-ban)",
+                        ),
+                    );
+                }
+                ui.add_space(space::S);
+                ui.horizontal(|ui| {
+                    if ui.button(t("取消", "Cancel")).clicked() {
+                        cancelled = true;
+                    }
+                    let valid = !self.ai_dismiss_reason.trim().is_empty();
+                    if ui
+                        .add_enabled(
+                            valid,
+                            egui::Button::new(t("确认驳回", "Confirm Dismiss")),
+                        )
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                });
+            });
+            if cancelled {
+                self.ai_dismiss_id = None;
+                self.ai_dismiss_reason.clear();
+                self.ai_dismiss_fp = false;
+            } else if confirmed {
+                let reason = self.ai_dismiss_reason.trim().to_string();
+                let fp = has_ip && self.ai_dismiss_fp;
+                match self.eng.dismiss_proposal_with_flag(id, &reason, fp) {
+                    Ok((true, removed, dismissed)) => {
+                        let mut msg = format!("{} #{}", t("已驳回建议", "Dismissed proposal"), id);
+                        if fp {
+                            msg.push_str(&format!(
+                                "{} {}{}",
+                                t("；解封 ", "; unbanned "),
+                                removed,
+                                t(" 条规则", " rules")
+                            ));
+                            if dismissed > 0 {
+                                msg.push_str(&format!(
+                                    "{} {}{}",
+                                    t("，收弃 ", ", dismissed "),
+                                    dismissed,
+                                    t(" 条同源建议", " same-source proposals")
+                                ));
+                            }
+                        }
+                        self.set_toast(msg);
+                        self.ai_dismiss_id = None;
+                        self.ai_dismiss_reason.clear();
+                        self.ai_dismiss_fp = false;
+                        self.refresh_cache();
+                    }
+                    Ok((false, _, _)) => {
+                        self.set_toast(t(
+                            "状态未变（建议已处理或不存在）",
+                            "No change (already handled or missing)",
+                        ));
+                        self.ai_dismiss_id = None;
+                        self.ai_dismiss_reason.clear();
+                        self.ai_dismiss_fp = false;
+                        self.refresh_cache();
+                    }
+                    // 失败保留弹窗与输入，便于修正后重试（无半完成态）
+                    Err(e) => {
+                        self.set_toast(format!("{}{}", t("驳回失败: ", "Dismiss failed: "), e))
+                    }
+                }
+            }
         }
     }
 }

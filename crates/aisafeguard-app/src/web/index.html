@@ -333,6 +333,15 @@ const EN = {
   '应用': 'Apply', '确认封禁': 'Confirm Ban', '驳回': 'Dismiss',
   '应用建议 #': 'Apply proposal #', '：按灰度 TTL 封禁目标 IP，到期自动解封。确认？': ': grey-TTL ban on target IP, auto-unban at expiry. Confirm?',
   '应用（灰度封禁生效）': 'applied (grey ban active)',
+  '驳回原因（必填，会落库用于审计/误报学习）：': 'Dismiss reason (required; stored for audit / FP learning): ',
+  '批量驳回原因（必填，逐条落库）：': 'Bulk dismiss reason (required; stored per proposal): ',
+  '驳回已中止：原因不能为空': 'Dismiss cancelled: reason must not be empty',
+  '批量驳回已中止：原因不能为空': 'Bulk dismiss cancelled: reason must not be empty',
+  '同时标记为误报并加入抑制库？': 'Also mark as false positive and add to the suppression list?',
+  '状态未变（可能已被处理）': 'no change (maybe already handled)',
+  '已驳回并标记误报（解封 ': 'dismissed and marked FP (unbanned ',
+  ' 条规则，收弃 ': ' rules, dismissed ',
+  ' 条同源建议）': ' same-source proposals)',
   '建议 #': 'Proposal #', '已': ' ', '操作失败：': 'Action failed: ',
   '（无详情）': '(no detail)', '分钟': ' min',
   '查询中…（第三方 ipwho.is）': 'Looking up… (ipwho.is)',
@@ -862,10 +871,22 @@ $('prop-bulk').onclick = async () => {
     !blockInfo.has(p.remote_ip));
   if (!targets.length) return showPropMsg(t('没有可批量驳回的低危待处理建议（高危或已被封禁目标的建议保留人工）'));
   if (!confirm(t('批量驳回 ') + targets.length + t(' 条 medium 及以下待处理建议？目标未封禁的才会被驳回，确认？'))) return;
+  // T3：批量只弹一次原因（必填），批量请求不标误报
+  const reason = prompt(t('批量驳回原因（必填，逐条落库）：'));
+  if (reason === null) return;
+  const r = reason.trim();
+  if (!r) return showPropMsg(t('批量驳回已中止：原因不能为空'));
   let ok = 0, fail = 0;
   for (const p of targets) {
-    try { await api('/api/proposals/' + p.id + '/dismiss', { method: 'POST' }); ok++; }
-    catch (_) { fail++; }
+    try {
+      const res = await api('/api/proposals/' + p.id + '/dismiss', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: r, false_positive: false }),
+      });
+      // 只有真正发生状态变更才算成功（并发下被他处处理的不计）
+      if (res.changed) ok++; else fail++;
+    } catch (_) { fail++; }
   }
   showPropMsg(t('批量驳回完成：成功 ') + ok + (fail ? t(' · 失败 ') + fail : ''));
   refreshProp();
@@ -876,10 +897,34 @@ $('prop').addEventListener('click', async (e) => {
   const dismiss = e.target.closest('button[data-dismiss]');
   if (apply || dismiss) {
     const id = apply ? apply.dataset.apply : dismiss.dataset.dismiss;
-    if (apply && !confirm(t('应用建议 #') + id + t('：按灰度 TTL 封禁目标 IP，到期自动解封。确认？'))) return;
+    if (apply) {
+      if (!confirm(t('应用建议 #') + id + t('：按灰度 TTL 封禁目标 IP，到期自动解封。确认？'))) return;
+      try {
+        await api('/api/proposals/' + id + '/apply', { method: 'POST' });
+        showPropMsg(t('建议 #') + id + ' ' + t('应用（灰度封禁生效）') + '.');
+        refreshProp();
+      } catch (err) { showPropMsg(t('操作失败：') + err.message); }
+      return;
+    }
+    // T3 单条驳回：必填原因；再决定是否同时标误报（加入抑制库）。
+    // 无来源 IP 的建议（调参/转正类）不能标误报：跳过 FP 确认，强制 false。
+    const reason = prompt(t('驳回原因（必填，会落库用于审计/误报学习）：'));
+    if (reason === null) return;
+    const r = reason.trim();
+    if (!r) return showPropMsg(t('驳回已中止：原因不能为空'));
+    const prop = lastPropRows.find((x) => String(x.id) === String(id));
+    const hasIp = !!(prop && prop.remote_ip && prop.remote_ip.trim());
+    const fp = hasIp ? confirm(t('同时标记为误报并加入抑制库？')) : false;
     try {
-      await api('/api/proposals/' + id + (apply ? '/apply' : '/dismiss'), { method: 'POST' });
-      showPropMsg(t('建议 #') + id + ' ' + (apply ? t('应用（灰度封禁生效）') : t('已驳回')) + '.');
+      const res = await api('/api/proposals/' + id + '/dismiss', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: r, false_positive: fp }),
+      });
+      const tail = !res.changed ? t('状态未变（可能已被处理）')
+        : fp ? t('已驳回并标记误报（解封 ') + res.removed_rules + t(' 条规则，收弃 ') + res.dismissed_proposals + t(' 条同源建议）')
+        : t('已驳回');
+      showPropMsg(t('建议 #') + id + ' ' + tail + '.');
       refreshProp();
     } catch (err) { showPropMsg(t('操作失败：') + err.message); }
     return;

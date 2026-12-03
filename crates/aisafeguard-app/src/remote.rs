@@ -307,9 +307,28 @@ impl Console for RemoteConsole {
         Ok(())
     }
 
-    fn dismiss_proposal(&self, id: i64) -> anyhow::Result<()> {
-        self.post(&format!("/api/proposals/{id}/dismiss"))?;
-        Ok(())
+    fn dismiss_proposal_with_flag(
+        &self,
+        id: i64,
+        reason: &str,
+        false_positive: bool,
+    ) -> anyhow::Result<(bool, usize, usize)> {
+        let v: serde_json::Value = self
+            .post_json(
+                &format!("/api/proposals/{id}/dismiss"),
+                &serde_json::json!({ "reason": reason, "false_positive": false_positive }),
+            )?
+            .json()?;
+        // changed 是驳回是否生效的唯一判据：缺失即协议错误，不能当成 false
+        let changed = v
+            .get("changed")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| anyhow!("响应缺少 changed 字段（协议错误）"))?;
+        Ok((
+            changed,
+            v["removed_rules"].as_u64().unwrap_or(0) as usize,
+            v["dismissed_proposals"].as_u64().unwrap_or(0) as usize,
+        ))
     }
 
     fn promote_rule(&self, id: i64) -> anyhow::Result<RuleRow> {

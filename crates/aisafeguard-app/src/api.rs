@@ -286,6 +286,39 @@ mod metrics_tests {
     }
 }
 
+#[cfg(test)]
+mod dismiss_body_tests {
+    use super::parse_dismiss_body;
+
+    /// T3：原因 trim 后必填（400 语义），false_positive 缺省 false。
+    #[test]
+    fn dismiss_body_requires_reason_and_defaults_fp_false() {
+        let ok =
+            parse_dismiss_body(r#"{"reason":"内部扫描器误报"}"#.as_bytes()).expect("合法请求体");
+        assert_eq!(ok.reason, "内部扫描器误报");
+        assert!(!ok.false_positive, "false_positive 缺省 false");
+
+        let fp = parse_dismiss_body(r#"{"reason":"x","false_positive":true}"#.as_bytes())
+            .expect("合法请求体");
+        assert!(fp.false_positive);
+
+        for bad in [
+            r#"{}"#.as_bytes(),
+            r#"{"reason":""}"#.as_bytes(),
+            r#"{"reason":"   "}"#.as_bytes(),
+            r#"{"reason":null}"#.as_bytes(),
+            b"not json".as_slice(),
+            b"".as_slice(),
+        ] {
+            assert!(
+                parse_dismiss_body(bad).is_err(),
+                "必须拒绝非法/空原因请求体: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+}
+
 fn err_resp(e: aisafeguard_core::error::Error) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -647,9 +680,49 @@ async fn confirm_campaign(State(s): State<AppState>, Path(id): Path<i64>) -> Res
     }
 }
 
-async fn dismiss_proposal(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
-    match s.engine.dismiss_proposal(id) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+/// T3 驳回请求体：reason 必填（trim 后非空），false_positive 缺省 false。
+#[derive(Deserialize)]
+struct DismissBody {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    false_positive: bool,
+}
+
+/// 解析并校验驳回请求体：JSON 非法/缺 reason/原因空白 → Err(中文错误)，
+/// handler 统一走 err_resp（400 + {"error": ...}）。抽成纯函数便于单测。
+fn parse_dismiss_body(bytes: &[u8]) -> std::result::Result<DismissBody, String> {
+    let b: DismissBody = serde_json::from_slice(bytes).map_err(|_| {
+        "请求体须为 JSON：{\"reason\": \"驳回原因\", \"false_positive\": false}".to_string()
+    })?;
+    if b.reason.trim().is_empty() {
+        return Err("驳回原因不能为空".into());
+    }
+    Ok(b)
+}
+
+/// T3：人工驳回（必填原因）+ 可选误报闭环。成功返回
+/// {ok, changed, removed_rules, dismissed_proposals}。
+async fn dismiss_proposal(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Response {
+    let b = match parse_dismiss_body(&body) {
+        Ok(b) => b,
+        Err(msg) => return err_resp(aisafeguard_core::error::Error::Config(msg)),
+    };
+    match s
+        .engine
+        .dismiss_proposal_with_flag(id, b.reason.trim(), b.false_positive)
+    {
+        Ok((changed, removed, dismissed)) => Json(json!({
+            "ok": true,
+            "changed": changed,
+            "removed_rules": removed,
+            "dismissed_proposals": dismissed,
+        }))
+        .into_response(),
         Err(e) => err_resp(e),
     }
 }

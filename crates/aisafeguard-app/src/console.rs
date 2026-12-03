@@ -49,7 +49,14 @@ pub trait Console: Send + Sync {
     fn confirm_campaign(&self, id: i64) -> anyhow::Result<()>;
     /// 蜜罐监听器热启停（0.5.12）：即时生效；run=true 启动 / false 停止
     fn toggle_listener(&self, name: &str, run: bool) -> anyhow::Result<()>;
-    fn dismiss_proposal(&self, id: i64) -> anyhow::Result<()>;
+    /// 人工驳回建议（T3）：原因为必填（调用方 trim 后校验）；false_positive =
+    /// 同时标记误报并抑制该来源。返回（是否发生变更, 解封规则数, 收弃建议数）
+    fn dismiss_proposal_with_flag(
+        &self,
+        id: i64,
+        reason: &str,
+        false_positive: bool,
+    ) -> anyhow::Result<(bool, usize, usize)>;
     /// 灰度规则转正：TTL 延长到 promote_ttl_secs（人工确认后的长期封禁）
     fn promote_rule(&self, id: i64) -> anyhow::Result<RuleRow>;
     /// 误报反馈：记录（30 天抑制）+ 解除该来源自动封禁 + 收弃 pending 建议；

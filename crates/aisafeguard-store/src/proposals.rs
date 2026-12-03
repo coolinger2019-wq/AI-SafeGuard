@@ -113,6 +113,21 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// 人工驳回（T3）：pending 才可驳回，原因与状态在同一 UPDATE 里原子落库。
+    /// 不存在/已处理返回 false（no-op）；原因清空校验由 API/GUI 层负责
+    /// （store 允许空串——超时归档等非人工路径不写原因）。
+    pub fn dismiss_proposal_with_reason(&self, id: i64, reason: &str) -> Result<bool> {
+        let n = self
+            .lock()?
+            .execute(
+                "UPDATE proposals SET status = 'dismissed', dismissed_reason = ?2
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id, reason],
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        Ok(n == 1)
+    }
+
     /// 启动清扫（审计 run-1 F2）：进程崩溃可能把建议遗留在 applying——
     /// 认领是进程内语义，重启后无人持有；启动时全部退回 pending。
     pub fn sweep_stuck_applying(&self) -> Result<usize> {
@@ -253,14 +268,14 @@ impl Store {
     }
 
     /// 误报标记：把该来源的全部 pending 建议一并收弃（用户已判定其为正常）。
-    /// 返回收弃条数。
-    pub fn dismiss_pending_proposals_for_ip(&self, remote_ip: &str) -> Result<i64> {
+    /// 原因写 dismissed_reason（误报闭环 T3：同源收弃也留原因）。返回收弃条数。
+    pub fn dismiss_pending_proposals_for_ip(&self, remote_ip: &str, reason: &str) -> Result<i64> {
         let n = self
             .lock()?
             .execute(
-                "UPDATE proposals SET status = 'dismissed'
+                "UPDATE proposals SET status = 'dismissed', dismissed_reason = ?2
                  WHERE status = 'pending' AND remote_ip = ?1 AND remote_ip != ''",
-                params![remote_ip],
+                params![remote_ip, reason],
             )
             .map_err(|e| Error::Store(e.to_string()))?;
         Ok(n as i64)

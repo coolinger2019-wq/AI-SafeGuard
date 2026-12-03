@@ -302,10 +302,14 @@ CREATE TABLE IF NOT EXISTS proposals (
     status          TEXT NOT NULL DEFAULT 'pending',
     applied_rule_id INTEGER,
     analysis        TEXT NOT NULL DEFAULT '',
+    -- AI 建议的灰度封禁时长（秒）；NULL = 引擎默认灰度时长
+    ttl_secs        INTEGER,
     -- F760-A 调参/治理建议：promote_rule/retire_rule 的目标规则名；tune_detection 的参数与值
     rule_name       TEXT NOT NULL DEFAULT '',
     tune_param      TEXT NOT NULL DEFAULT '',
-    tune_value      TEXT NOT NULL DEFAULT ''
+    tune_value      TEXT NOT NULL DEFAULT '',
+    -- T3 人工驳回原因（超时归档等非人工路径为 ''）
+    dismissed_reason TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
 
@@ -513,6 +517,7 @@ impl Store {
             "ALTER TABLE proposals ADD COLUMN rule_name TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE proposals ADD COLUMN tune_param TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE proposals ADD COLUMN tune_value TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE proposals ADD COLUMN dismissed_reason TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = conn.execute(sql, []); // 列已存在时报错，忽略
         }
@@ -1990,6 +1995,104 @@ mod tests {
 
         store.insert_ai_run("glm-4.7", true, "ok").unwrap();
         assert_eq!(store.list_ai_runs(5).unwrap().len(), 1);
+    }
+
+    /// T3：迁移后 dismissed_reason 列存在；人工驳回原因与状态同一条 UPDATE
+    /// 原子落库；非 pending/不存在的 id 为 no-op；空原因 store 层允许
+    /// （必填校验在 API/GUI 层）。
+    #[test]
+    fn proposal_dismiss_reason_migration_and_atomicity() {
+        let store = tmp_store("dismiss-reason");
+        let has_col: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('proposals') WHERE name = 'dismissed_reason'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_col, 1, "迁移后必须存在 dismissed_reason 列");
+
+        let pid = store
+            .insert_proposal(
+                "ai",
+                "block",
+                "high",
+                "in",
+                "tcp",
+                "203.0.113.66",
+                Some(2222),
+                None,
+                "扫描",
+                "分析",
+                "",
+                "",
+                "",
+            )
+            .unwrap();
+        assert!(
+            store
+                .dismiss_proposal_with_reason(pid, "内部扫描器误报")
+                .unwrap(),
+            "pending → dismissed 应返回 true"
+        );
+        let (status, reason): (String, String) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status, dismissed_reason FROM proposals WHERE id = ?1",
+                rusqlite::params![pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "dismissed");
+        assert_eq!(reason, "内部扫描器误报", "原因必须落库");
+
+        // 非 pending：no-op，且不得覆盖已有原因
+        assert!(!store.dismiss_proposal_with_reason(pid, "再次驳回").unwrap());
+        // 不存在的 id：no-op
+        assert!(!store.dismiss_proposal_with_reason(pid + 999, "x").unwrap());
+        let reason: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT dismissed_reason FROM proposals WHERE id = ?1",
+                rusqlite::params![pid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "内部扫描器误报", "no-op 不得改写原因");
+
+        // 空原因允许（store 不做业务校验，超时归档等路径不写原因）
+        let pid2 = store
+            .insert_proposal(
+                "ai",
+                "block",
+                "low",
+                "in",
+                "tcp",
+                "203.0.113.67",
+                None,
+                None,
+                "r",
+                "a",
+                "",
+                "",
+                "",
+            )
+            .unwrap();
+        assert!(store.dismiss_proposal_with_reason(pid2, "").unwrap());
+        let empty_reason: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT dismissed_reason FROM proposals WHERE id = ?1",
+                rusqlite::params![pid2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(empty_reason, "", "空原因允许且落库为空串");
     }
 
     #[test]

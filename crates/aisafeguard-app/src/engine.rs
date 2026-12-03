@@ -588,6 +588,37 @@ fn key_source() -> &'static str {
     }
 }
 
+/// 误报来源校验：须是可解析的公网地址（内网/回环/组播等本就受自动封禁
+/// 保护，标误报没有意义）。驳回+标误报前先校验，避免可预期的非法来源
+/// 在状态已变更后才报错。
+fn validate_fp_source(ip_str: &str) -> Result<IpAddr> {
+    let ip: IpAddr = ip_str
+        .trim()
+        .parse()
+        .map_err(|e| Error::Store(format!("IP 非法: {e}")))?;
+    if aisafeguard_core::is_protected_ip(ip) {
+        return Err(Error::Store(
+            "内网/回环地址本就受自动封禁保护，无需误报标记".into(),
+        ));
+    }
+    Ok(ip)
+}
+
+/// 驳回原因规范化（引擎唯一入口）：trim、去控制字符、截断 200 字符；
+/// 空则拒绝。驳回与误报抑制写同一串，避免各通道双重标准。
+fn normalize_reason(reason: &str) -> Result<String> {
+    let cleaned: String = reason
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    if cleaned.is_empty() {
+        return Err(Error::Store("驳回原因不能为空".into()));
+    }
+    Ok(cleaned)
+}
+
 impl EngineHandle {
     pub fn config(&self) -> AppConfig {
         self.cfg.read().expect("配置锁中毒").clone()
@@ -1283,11 +1314,46 @@ impl EngineHandle {
         Ok(Some(row))
     }
 
-    pub fn dismiss_proposal(&self, id: i64) -> Result<()> {
-        // 原子迁移即完整语义：pending 才可驳回，无需先读（不存在/已处理均 no-op）
-        self.store
-            .set_proposal_status_if(id, "pending", "dismissed", None)?;
-        Ok(())
+    /// 人工驳回（T3）：原因规范化后随状态原子落库。返回是否发生变更
+    /// （不存在/已处理为 no-op = false）。
+    pub fn dismiss_proposal(&self, id: i64, reason: &str) -> Result<bool> {
+        let reason = normalize_reason(reason)?;
+        // 原子迁移即完整语义：pending 才可驳回，无需先读
+        self.store.dismiss_proposal_with_reason(id, &reason)
+    }
+
+    /// 驳回 + 误报闭环（T3）：fp=true 时**先误报后驳回**——mark_false_positive
+    /// 以 IP 级抑制收弃该来源全部 pending（含本条，原因随收弃落库），失败时
+    /// 不产生「已驳回但未标误报」的半完成态，可幂等重试。返回
+    /// （本条是否发生变更, 解封规则数, 收弃的同源其余建议数）。
+    /// fp=false 走纯驳回（原子 pending→dismissed），返回 (bool, 0, 0)。
+    pub fn dismiss_proposal_with_flag(
+        &self,
+        id: i64,
+        reason: &str,
+        false_positive: bool,
+    ) -> Result<(bool, usize, usize)> {
+        let reason = normalize_reason(reason)?;
+        if !false_positive {
+            return Ok((self.dismiss_proposal(id, &reason)?, 0, 0));
+        }
+        // 预读：不存在/已处理则 no-op，不因对失效 id 的请求污染抑制库
+        let Some(p) = self.store.get_proposal(id)? else {
+            return Ok((false, 0, 0));
+        };
+        if p.status != "pending" {
+            return Ok((false, 0, 0));
+        }
+        // 调参/转正类建议没有来源 IP：明确拒绝，不静默降级
+        if p.remote_ip.trim().is_empty() {
+            return Err(Error::Store("该建议无来源 IP，不能标记误报".into()));
+        }
+        // 非法/内网来源在变更前报错（mark_false_positive 复用同一校验）
+        let ip = validate_fp_source(&p.remote_ip)?;
+        // P1：抑制必须按 IP 级记录——自动封禁主路径用 active_fp(..., None) 查询，
+        // 端口级记录命不中；同时避免 upsert 把已有 IP 级抑制降级为端口级。
+        let (dismissed, removed) = self.mark_false_positive(&ip.to_string(), &reason, None)?;
+        Ok((dismissed > 0, removed, dismissed.saturating_sub(1) as usize))
     }
 
     /// 灰度规则转正：TTL 延长到 promote_ttl_secs。只改记账（规则本体不动，
@@ -1340,15 +1406,7 @@ impl EngineHandle {
         note: &str,
         local_port: Option<u16>,
     ) -> Result<(i64, usize)> {
-        let ip: IpAddr = ip_str
-            .trim()
-            .parse()
-            .map_err(|e| Error::Store(format!("IP 非法: {e}")))?;
-        if aisafeguard_core::is_protected_ip(ip) {
-            return Err(Error::Store(
-                "内网/回环地址本就受自动封禁保护，无需误报标记".into(),
-            ));
-        }
+        let ip = validate_fp_source(ip_str)?;
         let src = ip.to_string();
         // 进提示词与库的都按不可信输入清洗
         let note: String = note.chars().filter(|c| !c.is_control()).take(200).collect();
@@ -1356,7 +1414,7 @@ impl EngineHandle {
             .insert_fp_feedback(&src, now_ts(), &note, local_port)?;
         // F805：误报反馈清零累进计数——被判定误报的源不该继续受罚升级
         self.store.reset_recidivism(&src)?;
-        let dismissed = self.store.dismiss_pending_proposals_for_ip(&src)?;
+        let dismissed = self.store.dismiss_pending_proposals_for_ip(&src, &note)?;
         let mut removed = 0usize;
         for r in self.store.list_rules()? {
             let auto = matches!(r.origin.as_str(), "engine" | "ai");
@@ -3557,8 +3615,15 @@ impl Console for EmbeddedConsole {
         self.0.apply_proposal(id).map_err(anyhow::Error::msg)
     }
 
-    fn dismiss_proposal(&self, id: i64) -> anyhow::Result<()> {
-        self.0.dismiss_proposal(id).map_err(anyhow::Error::msg)
+    fn dismiss_proposal_with_flag(
+        &self,
+        id: i64,
+        reason: &str,
+        false_positive: bool,
+    ) -> anyhow::Result<(bool, usize, usize)> {
+        self.0
+            .dismiss_proposal_with_flag(id, reason, false_positive)
+            .map_err(anyhow::Error::msg)
     }
 
     fn promote_rule(&self, id: i64) -> anyhow::Result<RuleRow> {
@@ -5290,6 +5355,370 @@ mod tests {
             assert!(
                 fw.added.lock().expect("mock 锁").is_empty(),
                 "回扫不得落任何真实封禁"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// T3 原因规范化（引擎唯一入口）：trim、去控制字符、截断 200 字符；
+    /// 空白/纯控制字符拒绝。
+    #[test]
+    fn normalize_reason_trims_controls_and_truncates() {
+        let long = format!("  {}  ", "错".repeat(250));
+        assert_eq!(
+            normalize_reason(&long).unwrap().chars().count(),
+            200,
+            "超长原因截断 200 字符"
+        );
+        assert_eq!(normalize_reason("  误报  ").unwrap(), "误报");
+        assert_eq!(normalize_reason("误\u{7}报").unwrap(), "误报");
+        assert!(normalize_reason("   ").is_err());
+        assert!(normalize_reason("\u{7}\u{0}").is_err());
+    }
+
+    /// T3 驳回 + 误报闭环：原因落库、fp=true 走 mark_false_positive（写抑制库、
+    /// 解封该来源自动规则、收弃同源其余 pending），fp=false 只驳回不碰抑制库。
+    #[test]
+    fn dismiss_with_reason_and_fp_flag_closes_loop() {
+        let dir = std::env::temp_dir().join(format!(
+            "asg-dismiss-fp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        rt.block_on(async {
+            let bus = EventBus::new(16);
+            let fw = Arc::new(MockFirewall::default());
+            let eng = Arc::new(EngineHandle {
+                cfg: RwLock::new(AppConfig::default()),
+                cfg_path: PathBuf::new(),
+                store: Arc::new(Store::open(&dir.join("aisafeguard.db")).expect("临时库")),
+                bus: bus.clone(),
+                firewall: fw.clone(),
+                detect: Arc::new(aisafeguard_detect::FreqEngine::new()),
+                capture: Arc::new(CaptureState::default()),
+                rules: Arc::new(RulesState::default()),
+                xdp: None,
+                rt: tokio::runtime::Handle::current(),
+                started: Instant::now(),
+                ai_running: Arc::new(AtomicBool::new(false)),
+                bus_lag_total: AtomicU64::new(0),
+                honeypot: aisafeguard_honeypot::start(
+                    &aisafeguard_core::config::HoneypotConfig {
+                        enabled: false,
+                        listeners: Vec::new(),
+                        ..Default::default()
+                    },
+                    bus.clone(),
+                    &dir,
+                ),
+                local_accounts: Arc::new(RwLock::new(std::collections::HashSet::new())),
+                credentials: Arc::new(
+                    CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
+                ),
+                credential_profile_cache: CredentialProfileCache::new("凭证观测画像"),
+                listener_stats_cache: ListenerStatsCache::new("listener 产出"),
+                corroboration: Arc::new(Mutex::new(
+                    crate::corroboration::CorroborationEngine::default(),
+                )),
+                fed_stats: Some(Arc::new(crate::fed::FedStats::default())),
+                token: String::new(),
+                version: "test",
+            });
+
+            let ip = "203.0.113.77";
+            let pid = eng
+                .store
+                .insert_proposal(
+                    "ai",
+                    "block",
+                    "high",
+                    "in",
+                    "tcp",
+                    ip,
+                    Some(2222),
+                    None,
+                    "扫描",
+                    "分析",
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap();
+            // 同源第二条 pending：误报通道应一并收弃
+            let same_src = eng
+                .store
+                .insert_proposal(
+                    "ai", "block", "low", "in", "tcp", ip, None, None, "r", "a", "", "", "",
+                )
+                .unwrap();
+            // 异源 pending：不得被误伤
+            let other = eng
+                .store
+                .insert_proposal(
+                    "ai",
+                    "block",
+                    "low",
+                    "in",
+                    "tcp",
+                    "203.0.113.78",
+                    None,
+                    None,
+                    "r",
+                    "a",
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap();
+            eng.store
+                .insert_rule(
+                    "aisafeguard-blk-fp",
+                    "in",
+                    "any",
+                    ip,
+                    None,
+                    "ai",
+                    "AI 建议",
+                    "AI",
+                    Some(now_ts() + 600),
+                )
+                .unwrap();
+            // 人工规则同源：误报通道只解封自动规则，人工不动
+            eng.store
+                .insert_rule(
+                    "aisafeguard-blk-manual",
+                    "in",
+                    "any",
+                    ip,
+                    None,
+                    "manual",
+                    "人工",
+                    "",
+                    None,
+                )
+                .unwrap();
+
+            let reason = "  内部扫描器\u{7}误报  ";
+            let normalized = "内部扫描器误报";
+            let (changed, removed, dismissed) =
+                eng.dismiss_proposal_with_flag(pid, reason, true).unwrap();
+            assert!(changed, "pending 建议应被驳回");
+            assert_eq!(removed, 1, "只解封该来源的自动规则");
+            assert_eq!(dismissed, 1, "收弃同源其余 pending（不含本条）");
+            {
+                let removed_rules = fw.removed.lock().expect("mock 锁");
+                assert_eq!(removed_rules.len(), 1, "只解封一条自动规则");
+                assert_eq!(
+                    removed_rules[0], "aisafeguard-blk-fp",
+                    "人工规则不得被误报通道删除"
+                );
+            }
+
+            // 原因落库（ProposalRow 不含该列，直查库验证）
+            let conn = rusqlite::Connection::open(dir.join("aisafeguard.db")).unwrap();
+            let (status, stored_reason): (String, String) = conn
+                .query_row(
+                    "SELECT status, dismissed_reason FROM proposals WHERE id = ?1",
+                    rusqlite::params![pid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "dismissed");
+            assert_eq!(stored_reason, normalized, "原因须规范化后落库");
+            let (same_status, same_reason): (String, String) = conn
+                .query_row(
+                    "SELECT status, dismissed_reason FROM proposals WHERE id = ?1",
+                    rusqlite::params![same_src],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(same_status, "dismissed");
+            assert_eq!(same_reason, normalized, "同源收弃与本条写同一串规范化原因");
+            let other_status: String = conn
+                .query_row(
+                    "SELECT status FROM proposals WHERE id = ?1",
+                    rusqlite::params![other],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(other_status, "pending", "异源建议不受影响");
+            drop(conn);
+
+            // 抑制库有该来源记录：P1 必须是 IP 级（local_port=NULL），
+            // 否则自动封禁主路径 active_fp(..., None) 命不中
+            let fp_rows = eng
+                .store
+                .list_active_feedback(now_ts(), 30 * 86_400, 10)
+                .unwrap();
+            let fp_row = fp_rows
+                .iter()
+                .find(|f| f.value == ip)
+                .expect("fp_feedback 必须落该来源");
+            assert_eq!(fp_row.note, normalized, "抑制记录使用同一串原因");
+            assert_eq!(fp_row.local_port, None, "驳回误报必须写 IP 级抑制");
+            assert_eq!(fp_row.count, 1);
+
+            // 重复驳回：no-op（不改原因、不重复解封/收弃/累加抑制计数）
+            let (again, r2, d2) = eng.dismiss_proposal_with_flag(pid, "再次", true).unwrap();
+            assert!(!again && r2 == 0 && d2 == 0, "已处理建议应 no-op");
+            let fp_after = eng
+                .store
+                .list_active_feedback(now_ts(), 30 * 86_400, 10)
+                .unwrap();
+            assert_eq!(
+                fp_after
+                    .iter()
+                    .find(|f| f.value == ip)
+                    .expect("抑制记录仍在")
+                    .count,
+                1,
+                "no-op 不得重复写误报"
+            );
+
+            // fp=false：只驳回，不写抑制库/不解封
+            let (changed3, r3, d3) = eng
+                .dismiss_proposal_with_flag(other, "低危积压", false)
+                .unwrap();
+            assert!(changed3);
+            assert_eq!((r3, d3), (0, 0), "fp=false 不触发误报闭环");
+            assert!(
+                !eng.store.fp_history_exists("203.0.113.78").unwrap(),
+                "fp=false 不得写 fp_feedback"
+            );
+
+            // P1 不降级：先有 IP 级抑制，再次驳回勾选误报后仍须是 IP 级
+            let ip_ip_level = "203.0.113.90";
+            eng.mark_false_positive(ip_ip_level, "先 IP 级抑制", None)
+                .unwrap();
+            let pid_ip_level = eng
+                .store
+                .insert_proposal(
+                    "ai",
+                    "block",
+                    "low",
+                    "in",
+                    "tcp",
+                    ip_ip_level,
+                    Some(3389),
+                    None,
+                    "r",
+                    "a",
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let (c4, r4, d4) = eng
+                .dismiss_proposal_with_flag(pid_ip_level, "再次驳回", true)
+                .unwrap();
+            assert!(c4, "该来源仅此一条 pending，应被收弃");
+            assert_eq!((r4, d4), (0, 0));
+            let fp_rows = eng
+                .store
+                .list_active_feedback(now_ts(), 30 * 86_400, 10)
+                .unwrap();
+            let fp_row = fp_rows
+                .iter()
+                .find(|f| f.value == ip_ip_level)
+                .expect("抑制记录存在");
+            assert_eq!(
+                fp_row.local_port, None,
+                "已有的 IP 级抑制不得被 upsert 降级为端口级"
+            );
+            assert_eq!(fp_row.note, "再次驳回", "误报原因刷新为最新一次");
+            assert_eq!(fp_row.count, 2, "同一来源聚合计数");
+
+            // fp=true 且无来源 IP：明确报错，提案保持 pending（不做半完成状态）
+            let pid_no_ip = eng
+                .store
+                .insert_proposal(
+                    "ai",
+                    "tune_detection",
+                    "low",
+                    "in",
+                    "tcp",
+                    "",
+                    None,
+                    None,
+                    "调参",
+                    "a",
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let err = eng
+                .dismiss_proposal_with_flag(pid_no_ip, "无 IP 建议", true)
+                .unwrap_err();
+            assert!(err.to_string().contains("无来源 IP"), "错误须明确: {err}");
+            assert_eq!(
+                eng.store.get_proposal(pid_no_ip).unwrap().unwrap().status,
+                "pending",
+                "报错不得改变提案状态"
+            );
+            // fp=false 仍可正常驳回无来源 IP 的建议
+            assert!(
+                eng.dismiss_proposal_with_flag(pid_no_ip, "无 IP 建议", false)
+                    .unwrap()
+                    .0
+            );
+
+            // 内网/非法来源：在变更前报错，提案保持 pending
+            for (bad_ip, want_msg) in [("192.168.1.5", "无需误报标记"), ("not-an-ip", "IP 非法")]
+            {
+                let pid_bad = eng
+                    .store
+                    .insert_proposal(
+                        "ai", "block", "low", "in", "tcp", bad_ip, None, None, "r", "a", "", "", "",
+                    )
+                    .unwrap();
+                let err = eng
+                    .dismiss_proposal_with_flag(pid_bad, "非法来源", true)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(want_msg),
+                    "{bad_ip} 错误须含「{want_msg}」: {err}"
+                );
+                assert_eq!(
+                    eng.store.get_proposal(pid_bad).unwrap().unwrap().status,
+                    "pending",
+                    "{bad_ip} 报错后提案仍须 pending"
+                );
+            }
+
+            // 引擎入口拒绝空白/纯控制字符原因，状态不变
+            let pid_blank = eng
+                .store
+                .insert_proposal(
+                    "ai",
+                    "block",
+                    "low",
+                    "in",
+                    "tcp",
+                    "203.0.113.91",
+                    None,
+                    None,
+                    "r",
+                    "a",
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap();
+            assert!(
+                eng.dismiss_proposal_with_flag(pid_blank, " \u{7} ", false)
+                    .is_err(),
+                "空白/控制字符原因必须拒绝"
+            );
+            assert_eq!(
+                eng.store.get_proposal(pid_blank).unwrap().unwrap().status,
+                "pending"
             );
             let _ = std::fs::remove_dir_all(&dir);
         });
