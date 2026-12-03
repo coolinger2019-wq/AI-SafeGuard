@@ -359,3 +359,47 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   `aisafeguard.db?mode=ro`（10-19）可清理；backups 4 套 622MB 建议保留 2-3 套
 - **cap 观察**：30 是否足够、07:47 后回扫是否继续消化，24-48h 后看
   proposals_pending 与 ai_runs 回扫计数再定（60 为备选 headroom）
+
+# 2026-12-03 第二批（12-03 自审 + v0.9.3 发版）
+
+> 自审来源：`/var/lib/aisafeguard/suggestions/2026-12-03.md`（07:05 UTC，数据
+> 窗口 7d；蜜罐 2.07 万、检测 7491、自动封禁 473、提案 491/应用 280、待决 211、
+> 驳回 1071 而 fp_marks=0、存活规则 107/7d 增 483 删 419、notify.url 仍空）。
+> 用户授权本批可发版（v0.9.3 收口上一批 T2/T3/T6 代码 + 本批改动）。
+
+## 可行性评估（6 条）
+
+| # | 意见 | 路径 | 评估 |
+|---|---|---|---|
+| 1 | 待决 211：cap 30→60 且 min_honey_payload 2→3（先过滤后放量） | 配置 | **data-gated**：需先量化 7d 提案 payload 分布与 honey=3 的反事实影响（避免拍脑袋放宽/收紧） |
+| 2 | 驳回 1071 但 fp_marks=0，抑制链路未启用 | 代码+运维 | **可做**：驳回必填原因（API+Web）+ 误报标记闭环 + fp_marks_7d KPI；对历史驳回做抽样归因（只标注确认误报，不批量猜） |
+| 3 | 7d 增 483 删 419、存活仅 107，封禁抖动 | 配置 | **data-gated**：先算每 IP add/remove 周期与重封率，再评估 TTL 86400→604800 的收益/误封滞留风险 |
+| 4 | notify.url 空，自动封禁无人值守 | 配置 | **不可执行**：等用户给 webhook/IM 地址（#46 不变） |
+| 5 | 蜜罐 2.07 万命中 2.4% 转提案，无 listener 维度统计 | 代码 | **可做**：7d 按 listener 统计命中/凭据/封禁，进 StatusReport + /api/metrics（先出数据，再决定关停零产出监听器） |
+| 6 | 发版 | 发布 | **可做（用户已授权）**：v0.9.3 收口 T2 磁盘水位、T3 凭据画像、T6 回扫分页 + 本批改动，tag 触发 CI 双平台构建，deploy.sh 部署并全量验证 |
+
+## 任务与波次
+
+- **T1 数据评估（VPS 只读）**：①7d 提案 payload 分布（0/1/2/3+）与 applied/pending
+  交叉，回放 min_honey_payload=3 的拦截量；②驳回 1071 条归因（可用的 reason 文本/
+  严重度/来源 IP 重复度，哪些 IP 可确认为误报、哪些是低置信真攻击）；③封禁抖动
+  分析（每 IP add/remove 周期、重封率、TTL=7d 模拟收益与滞留风险）→ 建议值
+- **T2 按 listener 产出统计（code）**：store 7d 聚合（hits/credential/封禁按端口→
+  listener 映射）；StatusReport.listener_stats + /api/metrics 逐 listener 行 +
+  `fp_marks_7d` KPI；单测。仅观测
+- **T3 误报反馈闭环（code）**：proposals 增 dismissed_reason 列（枚举式幂等迁移）；
+  `POST /api/proposals/{id}/dismiss` 接受 reason + fp 标记（fp=true 时同步写
+  fp_feedback）；Web 驳回弹原因、可选"误报"；GUI 同样处理（若 GUI 改动过大，
+  报告后留 backlog）；单测
+- **T4 策略调整（VPS，依 T1）**：TTL/门槛/cap 按数据结论执行；notify 留阻塞；
+  备份+重启+11/11 监听+验链+回滚
+- **T5 v0.9.3 发版**：workspace 0.9.2→0.9.3 + CHANGELOG 节（T2/T3/T6 + 本批）+
+  tag v0.9.3 + CI release 双平台绿 + deploy.sh 部署 VPS + 产物/哈希链/监听验证
+- **T6 收尾**：plan.md 记录（含 T1 结论、T4 变更、发版与部署数据、新遗留）+ 双推
+
+## 波次编排
+
+- Wave 1：T1（VPS 只读）∥ T2（code）——介质不冲突
+- Wave 2：T3（code）∥ T4（VPS 配置）——介质不冲突；T4 用 T1 结论
+- Wave 3：T5 发版（repo+CI+部署）→ T6 收尾（顺序）
+- 每个任务后独立 code-reviewer；修复后提交；发版前最终门禁
