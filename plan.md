@@ -222,4 +222,17 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   Windows 不设——其语义是可被劫持的强制绑定（MSDN 明文），靠 AddrInUse 重试 3×500ms
   兜底；错误路径逐臂等价保留（含 Windows 10013 保留端口），workspace 339 测试全绿 +
   clippy 0 告警，独立审查 PASS；12-02 重启期 3389 触竞态即本项起因）
+- [x] **依赖 PR 清理 + CI 三红修复** ✅ 2026-12-03（dependabot 7 个开放 PR 处置：
+  #9 download-artifact 4→8、#6 action-gh-release 2→3、#13 russh 0.65.1、#11 toml
+  1.1.6、#8 rustix 1.1.6 合入；#10 egui_extras 0.37 / #12 sha2 0.11 评估暂缓——
+  均为破坏性 API 重写（egui WidgetText/Button、sha2 io::Write/LowerHex 消失），无
+  安全动机，PR 留评论待整体迁移。supply-chain 8 漏洞清零：rusqlite 0.37→0.43
+  （libsqlite3-sys 0.35→0.40，CVE-2026-119375）+ curve25519-dalek 5.1.0 /
+  etherparse 0.18.3 / quinn-proto 0.11.19 / quinn-udp 0.5.16 / url 2.5.9 /
+  pin-project-lite 0.2.19 锁更新；deny.toml 按既有政策收录 chrono unmaintained
+  （RUSTSEC-2026-0543，无 CVE，迁 jiff/time 独立排期）。test-headless 红 = rust
+  1.100 新 lint clippy::duplicated_attributes（proposals.rs 删重复 allow）；lint
+  红 = rustfmt 1.100 漂移（net.rs:221，api.rs 之后第二次——本地 1.98 与 CI stable
+  的 fmt 规则差，本地已装 1.100.1 工具链做双变体预检）；另修 v0.9.2 bump 漏更的
+  Cargo.lock workspace 成员版本）
 
