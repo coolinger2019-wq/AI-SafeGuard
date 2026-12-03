@@ -241,3 +241,11 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   +nightly 保持原链；升级=手动改 channel+本地双变体预检+CI 全绿，不再自动跟
   stable）
 
+- [x] **sha2 0.11 + egui 0.38 两项 dependabot 升级手动化** ✅ 2026-12-03（#12
+  sha2：digest 0.11 破坏性——Sha256 去 io::Write（备份额校验改 64KB 分块）、
+  digest 去 LowerHex（4 处指纹/测试改 {b:02x} 手动编码），迁移面 5 文件；#10
+  egui：eframe/egui/egui_extras 三包统一收口到最新 0.38.0（0.37/0.38 是渐进式，
+  0.36 大断层之后 gui/5867 行仅 4 处改动：Id::new→Id::unique；default_fonts
+  移出 egui 默认特性但 eframe 默认仍含，字体行为不变；Panel AsIdSalt 与
+  Screenshot 回调未触及；egui 树无重复版本）。两项均过 fmt/clippy 双变体
+  -D warnings + 全量测试 + audit/deny，PR #10/#12 关闭）

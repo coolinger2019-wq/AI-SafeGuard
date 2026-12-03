@@ -70,9 +70,9 @@ socket2 = { version = "0.6", default-features = false }
 # time 特性：rustix 1.1.5 的 net 单独启用时 linux_raw 后端缺 timespec（sockopt 需要）
 rustix = { version = "1.1", features = ["net", "time"] }
 axum = "0.8"
-eframe = "0.36"
-egui = "0.36"
-egui_extras = "0.36"
+eframe = "0.38"
+egui = "0.38"
+egui_extras = "0.38"
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
 # H101：russh SSH 服务端（蜜罐中交互）。默认特性是 aws-lc-rs——Windows 构建要

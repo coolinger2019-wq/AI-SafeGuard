@@ -414,7 +414,7 @@ impl AisafeApp {
         if let Some(node) = self.org_pending_revoke.clone() {
             let mut confirmed = false;
             let mut cancelled = false;
-            egui::Modal::new(egui::Id::new("revoke-confirm")).show(ui.ctx(), |ui| {
+            egui::Modal::new(egui::Id::unique("revoke-confirm")).show(ui.ctx(), |ui| {
                 ui.label(
                     RichText::new(format!("确认吊销驱离 {node}？"))
                         .size(type_scale::TITLE)

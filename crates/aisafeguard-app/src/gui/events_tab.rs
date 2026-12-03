@@ -229,7 +229,7 @@ fn event_detail_ui(ui: &mut egui::Ui, ev: &EventRow) {
                     ))
                     .size(type_scale::CAPTION),
                 )
-                .id_salt(egui::Id::new("event-interaction").with(ev.id))
+                .id_salt(egui::Id::unique("event-interaction").with(ev.id))
                 .default_open(true)
                 .show(ui, |ui| {
                     const MAX_STEPS: usize = 20;
@@ -266,7 +266,7 @@ fn event_detail_ui(ui: &mut egui::Ui, ev: &EventRow) {
                     egui::RichText::new(t("载荷（清洗截断）", "Payload (sanitized, truncated)"))
                         .size(type_scale::CAPTION),
                 )
-                .id_salt(egui::Id::new("event-payload").with(ev.id))
+                .id_salt(egui::Id::unique("event-payload").with(ev.id))
                 .default_open(true)
                 .show(ui, |ui| {
                     const MAX_DETAIL_PAYLOAD: usize = 2000;

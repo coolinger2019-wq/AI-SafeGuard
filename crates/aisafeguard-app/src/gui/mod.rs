@@ -507,7 +507,7 @@ impl AisafeApp {
         }
         if let Some((_, msg)) = &self.toast {
             let msg = msg.clone();
-            egui::Area::new(egui::Id::new("toast"))
+            egui::Area::new(egui::Id::unique("toast"))
                 .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -28.0])
                 .show(ctx, |ui| {
                     Frame::new()
