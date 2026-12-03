@@ -1,0 +1,10 @@
+# 工具链钉版（2026-12-03 决策）：rustfmt/clippy 规则随 stable 漂移已踩两次
+# （api.rs、net.rs 的 fmt 差异，第二次直接打红 main）。本地 rustup 自动使用本
+# 文件；CI/发版流水线不再各自拉最新 stable，由本文件统一决定版本——本地与 CI
+# 永远同版。升级方式（手动，全量验证后合入）：改 channel →
+# rustup toolchain install → cargo fmt --all -- --check +
+# cargo clippy --workspace [--no-default-features] --all-targets -- -D warnings
+# → CI 全绿。eBPF 构建仍显式用 nightly（cargo +nightly，不走本文件）。
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

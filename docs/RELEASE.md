@@ -130,9 +130,10 @@ cc crate 自动找到 musl 工具链。预判的坑点全部没踩：
 spike 验证为零代码改动、体积持平、全静态彻底消除「构建机 glibc ≥ 部署机」
 这一整类供应链漂移事故，运行验证通过——据此正式 Release 构建切 musl。
 build.yml build-linux 已实施（CI 落地步骤不是零配置）：`apt install
-musl-tools` + `rustup target add --toolchain stable
-x86_64-unknown-linux-musl` + `--target` 参数（照抄时别省 `--toolchain stable`
-——build.yml 里该步之后 default 链已切 nightly，省略版会装错链）
+musl-tools` + `rustup target add x86_64-unknown-linux-musl` + `--target`
+参数（target 挂到仓库根 rust-toolchain.toml 钉版链——该步之后 default 链虽已
+切 nightly，但目录内 rust-toolchain.toml 优先于 default，省略 `--toolchain`
+也不会装错；2026-12 起工具链由该文件钉死 1.100.1，发版构建不再随 stable 漂移）
 （runner 镜像默认没有 musl-tools——spike 第一步就是装它），另加 fail-closed
 静态性验证步骤：`ldd` 报 not a dynamic executable / `readelf -d` 无 NEEDED
 才通过，产物回退动态链接即硬失败，挡在发布前。

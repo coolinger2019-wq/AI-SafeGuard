@@ -234,5 +234,10 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   1.100 新 lint clippy::duplicated_attributes（proposals.rs 删重复 allow）；lint
   红 = rustfmt 1.100 漂移（net.rs:221，api.rs 之后第二次——本地 1.98 与 CI stable
   的 fmt 规则差，本地已装 1.100.1 工具链做双变体预检）；另修 v0.9.2 bump 漏更的
-  Cargo.lock workspace 成员版本）
+  Cargo.lock workspace 成员版本。**工具链钉版**：加 rust-toolchain.toml 钉
+  1.100.1，成为本地/CI/发版构建唯一版本来源——ci.yml 五 job 与 build.yml 两 job
+  去 dtolnay@stable 改 rustup 按文件安装，musl target 与 release 构建去
+  --toolchain stable/+stable（目录内文件优先于 nightly default），bpf-linker 显式
+  +nightly 保持原链；升级=手动改 channel+本地双变体预检+CI 全绿，不再自动跟
+  stable）
 

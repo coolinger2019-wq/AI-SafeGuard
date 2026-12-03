@@ -404,3 +404,26 @@ cargo tree 把两边量化清楚，结论是**现在不做**，数据存档待�
   参数若取空值即最大范围动作，属"设计即陷阱"，用到时先显式带值 dry 看输出。
 - **诚实记录**：此条由监督者（software-architect 会话）如实记录，已向用户
   披露；journal 归档无备份、不可恢复——rsyslog 文本日志是仅存的并行历史。
+
+## rustfmt/clippy 随 stable 漂移，工具链钉版 1.100.1（2026-12-03）
+
+- **现象**：同一天两道门被工具链版本差打红。① lint 门禁：net.rs:221 被
+  rustfmt 1.100 判为需重排（本地 1.98 的 rustfmt 排的是旧样式）——这是
+  api.rs（bdd13ba）之后**第二次**同因漂移、第一次系统性处置；② test-headless：
+  rust 1.100 新增 `clippy::duplicated_attributes`，proposals.rs 里重复的
+  `#[allow(clippy::too_many_arguments)]` 在 `-D warnings` 下直接打死 job。
+- **根因**：CI 各 job 用 `dtolnay/rust-toolchain@stable` 动态拉最新 stable
+  （当时 1.100.1），本地长期停在 1.98.1；rustfmt 排版规则与 clippy lint 集合
+  都随版本演进而门禁是 fail-closed——漂移迟早以红门形式暴露，且修法经常只是
+  "换新格式"，没有信息量。
+- **决策**：仓库根 `rust-toolchain.toml` 钉 `channel = "1.100.1"`（components
+  clippy/rustfmt），作为本地与 CI 的**唯一版本来源**；ci.yml 五个 job 与
+  build.yml 两个构建 job 全部去掉 dtolnay@stable，改
+  `rustup toolchain install && cargo --version`（rustup 按目录内文件自动装）；
+  build.yml 的 musl target add / release 构建去掉 `--toolchain stable` 与
+  `+stable`（目录内文件优先于 nightly default，注释已写明），bpf-linker 安装
+  显式 `+nightly` 保持原行为（nightly 只服务 eBPF 链）。
+- **升级流程（手动，不再自动跟随 stable）**：改 channel → 本地
+  `cargo fmt --all -- --check` + clippy gui/headless 双变体 `-D warnings`
+  全过 → CI 全绿才合入。ESR 式取舍：宁可落后 stable 一个版本，也不让门禁
+  在无人察觉时更换裁判。

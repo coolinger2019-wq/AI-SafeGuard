@@ -14,7 +14,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # 工具链版本唯一来源 = 仓库根 rust-toolchain.toml（钉 1.100.1，
+      # 防 fmt/clippy 随 stable 漂移；本地 rustup 自动读取同一文件）
+      - name: 安装钉版工具链（rust-toolchain.toml）
+        env:
+          RUSTUP_NO_UPDATE_CHECK: 1
+        run: rustup toolchain install && cargo --version
       - uses: Swatinem/rust-cache@v2
       - name: 单元测试
         run: cargo test --workspace
@@ -26,7 +31,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # 工具链版本唯一来源 = 仓库根 rust-toolchain.toml（钉 1.100.1，
+      # 防 fmt/clippy 随 stable 漂移；本地 rustup 自动读取同一文件）
+      - name: 安装钉版工具链（rust-toolchain.toml）
+        env:
+          RUSTUP_NO_UPDATE_CHECK: 1
+        run: rustup toolchain install && cargo --version
       - uses: Swatinem/rust-cache@v2
       - name: 单元测试（headless 变体）
         run: cargo test --workspace --no-default-features
@@ -39,9 +49,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # 工具链版本唯一来源 = 仓库根 rust-toolchain.toml（钉 1.100.1，
+      # 防 fmt/clippy 随 stable 漂移；本地 rustup 自动读取同一文件）
+      - name: 安装钉版工具链（rust-toolchain.toml）
+        env:
+          RUSTUP_NO_UPDATE_CHECK: 1
+        run: rustup toolchain install && cargo --version
       - uses: Swatinem/rust-cache@v2
       - name: rustfmt 门禁（F795）
         run: cargo fmt --all -- --check
@@ -52,7 +65,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # 工具链版本唯一来源 = 仓库根 rust-toolchain.toml（钉 1.100.1，
+      # 防 fmt/clippy 随 stable 漂移；本地 rustup 自动读取同一文件）
+      - name: 安装钉版工具链（rust-toolchain.toml）
+        env:
+          RUSTUP_NO_UPDATE_CHECK: 1
+        run: rustup toolchain install && cargo --version
       - name: 安装 cargo-deny / cargo-audit
         uses: taiki-e/install-action@v2
         with:
@@ -66,7 +84,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      # 工具链版本唯一来源 = 仓库根 rust-toolchain.toml（钉 1.100.1，
+      # 防 fmt/clippy 随 stable 漂移；本地 rustup 自动读取同一文件）
+      - name: 安装钉版工具链（rust-toolchain.toml）
+        env:
+          RUSTUP_NO_UPDATE_CHECK: 1
+        run: rustup toolchain install && cargo --version
       - uses: Swatinem/rust-cache@v2
       - name: 安装 cargo-auditable
         uses: taiki-e/install-action@v2
