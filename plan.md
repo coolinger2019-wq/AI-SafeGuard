@@ -249,3 +249,62 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   移出 egui 默认特性但 eframe 默认仍含，字体行为不变；Panel AsIdSalt 与
   Screenshot 回调未触及；egui 树无重复版本）。两项均过 fmt/clippy 双变体
   -D warnings + 全量测试 + audit/deny，PR #10/#12 关闭）
+
+# 2026-12-03 自审未决项处置批次（software-architect 评估 → subagent 执行）
+
+> 自审来源：VPS `/var/lib/aisafeguard/suggestions/` 2026-11-26 ~ 12-02 共 7 份
+> （库内 suggestions：completed 20 / pending 14 / rejected 2）。已修正项不重复：
+> TTL 86400、JA4、fp_ignore=low、fed 关闭、exposure 21600、#61 端口核实、
+> retention 180。**情报面（多源/fed）按用户指示本批不处理**。
+
+## 数据底账（2026-12-03 只读实测）
+
+- proposals：applied 2029 / dismissed 1071 / **pending 221**（critical 3、high 44、
+  medium 130、low 44）；7d 新增 block 474、credential_spray 15、tune 1
+- 近 7d 事件：蜜罐命中约 2.3 万（rdp 11784/载荷 11339、smb 2067、ssh 2047、
+  mcp 1170、http 1123、es 1029、generic 831…）；detection 7499；credential_observed
+  1683（payload 仅用户名，无口令明文）
+- 规则在线：ai 62 / engine 30 / intel 5；磁盘 9.4G/25G（41%）；archive 目录未产生
+  （retention 180d 未到龄，`archive_dir=""` 隐式 = data_dir/archive，修剪仅在启动时）
+- 配置路径：`/root/.config/aisafeguard/config.toml`；热更/重启契约见
+  `config.rs::restart_required`（[ai]/[detect]/[detect.rules]/[notify] 热更；
+  [honeypot.shell]/[store]/监听列表/捕获需重启）
+
+## 可行性评估（8 条未修正意见）
+
+| # | 意见 | 处置路径 | 评估 |
+|---|---|---|---|
+| 1 | 待决 221 积压 / auto_apply 门槛（11-28、12-01、#57） | 配置热更 | **可做，data-gated**：先按证据广度归因，再调 min_honey_payload / max_per_day |
+| 2 | 蜜罐 2.3 万命中转化低（11-26、11-28、12-01） | 阈值/代码 | **先评估**：F802 repeat(20/600s)/cred_spray(5/600s) 已在；看未转化形态再决定是否调阈值，不盲降 |
+| 3 | detect.rules.auto_block=false（11-27） | 配置热更 | **data-gated**：看 engine 规则命中量与误报，再决定开不开 |
+| 4 | 磁盘水位/归档（11-28、12-02） | 代码+配置 | **可做**：/api/metrics 加水位数指标 + 85% 告警事件（sysinfo 已在树）；archive_dir 显式化 |
+| 5 | max_snippet_chars 200→800（12-02） | 配置热更 | **可做**：热更后观察 24h 提案转化率与 token 成本 |
+| 6 | telnet shell 关闭（12-02） | 配置+重启 | **可做**：开启 + max_commands=50（与 ssh shell 同栈仿真） |
+| 7 | 凭据 1525 次观测未二次利用（11-27，#53） | 代码 | **MVP 可做**：7d 来源画像（尝试数/用户名复用/熵）进 StatusReport+API，先观测不自动封 |
+| 8 | notify.url 空 / xdp native（11-26、11-27） | — | **不可执行**：#46 等用户给 webhook；#52 已决定 skb 观察期 |
+
+## 任务（每波 2 个 subagent，独立 code-reviewer 审查，问题修后提交）
+
+- **T1 数据评估（只读 VPS）**：pending 221 逐条证据广度归因（哪道门挡）、蜜罐
+  未转化形态（按 listener/来源/IP→detection→rule 联动）、规则面命中与误报、
+  磁盘增长与归档现状 → 结构化结论 + 建议参数值。验收：数字可复算、结论可执行
+- **T2 磁盘水位告警（code）**：/api/metrics 增 data_dir used/total/percent；
+  >85% 发 engine warning 事件（1h 节流）；单测。验收：双平台编译 + metrics 测试
+- **T3 凭据情报 MVP（code，#53）**：store 聚合 credential_observed（7d）→
+  来源 IP 画像（尝试数、用户名去重、跨源用户名复用）；进 StatusReport + /api/status；
+  仅观测不自动封。验收：查询单测 + 空库/边界
+- **T4 配置修正（VPS）**：max_snippet_chars 200→800（热更）；telnet_enabled=true +
+  max_commands=50（重启）；store.archive_dir 显式 `/var/lib/aisafeguard/archive`
+  （重启）；先备份 config，重启后验证 12/12 监听 + 哈希链连续 + 配置生效，留回滚
+- **T5 策略调优（VPS，data-gated）**：依 T1 结论执行（候选：min_honey_payload、
+  max_per_day、rules.auto_block、F802 阈值只记录不改代码）；每项附前后观测指标与回滚
+- **T6 收尾**：plan.md/CHANGELOG 留痕、双变体 fmt/clippy -D warnings + 全量测试 +
+  CI/build 双 workflow 绿、双推
+
+## 波次编排（并发判断）
+
+- Wave 1：T1（VPS 只读）∥ T2（repo 代码）——介质不冲突，可并发
+- Wave 2：T3（repo 代码）∥ T4（VPS 配置）——介质不冲突，可并发
+- Wave 3：T5（依 T1/T3 结果）→ T6（依全部结果）——顺序执行
+- 审查：每个任务完成后派独立 code-reviewer；代码类审 diff/单测，运维类审配置
+  diff/验证证据/回滚路径；发现问题修复后由我复核再提交
