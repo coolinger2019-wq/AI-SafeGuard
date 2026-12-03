@@ -221,10 +221,13 @@ mod tests {
         });
         // timeout 上界锚定默认快窗（3×500ms）：若默认参数被改坏（如间隔变 5s），
         // 绑定成功会晚于 2s，测试即红——防止默认接线退化而测试仍绿。
-        let l = tokio::time::timeout(Duration::from_secs(2), bind_tcp_listener_retried(addr, None, "test"))
-            .await
-            .expect("默认参数下快窗内应绑定成功（2s 上界）")
-            .expect("持有方释放后重试应绑定成功");
+        let l = tokio::time::timeout(
+            Duration::from_secs(2),
+            bind_tcp_listener_retried(addr, None, "test"),
+        )
+        .await
+        .expect("默认参数下快窗内应绑定成功（2s 上界）")
+        .expect("持有方释放后重试应绑定成功");
         assert_eq!(l.local_addr().unwrap().port(), port);
         releaser.join().unwrap();
     }
