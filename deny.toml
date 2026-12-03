@@ -16,6 +16,10 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # chrono 0.4.45：上游宣布停止维护（2026-09 公告，建议迁 jiff/time），无 CVE，
+    # 仅用于时间戳/格式化，不在安全判定链路上。迁 jiff/time 是独立工程（app/core/
+    # russh-util 多处 API），0.9.3 补审计门禁时评估收录；迁移完成后移除本条。
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
