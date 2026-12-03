@@ -355,7 +355,8 @@ fn sha256_hex(path: &std::path::Path) -> Result<String> {
     let data = std::fs::read(path).with_context(|| format!("读取 {path:?} 失败"))?;
     let mut h = Sha256::new();
     h.update(&data);
-    Ok(format!("{:x}", h.finalize()))
+    // sha2 0.11 的 digest 不再实现 LowerHex（digest 0.11 变更），手动转 hex
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// PowerShell 单引号字符串：' → ''（不插值）。

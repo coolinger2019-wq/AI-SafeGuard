@@ -193,7 +193,11 @@ mod signing {
     /// 公钥指纹：公钥点字节的 SHA-256（发布页公示，供人工核对公钥未被调包）。
     pub(crate) fn pubkey_fingerprint(pub_point_hex: &str) -> Result<String> {
         let point = parse_pub_point(pub_point_hex).map_err(|e| anyhow!("{e}"))?;
-        Ok(format!("{:x}", Sha256::digest(&point)))
+        // sha2 0.11 的 digest 不再实现 LowerHex（digest 0.11 变更），手动转 hex
+        Ok(Sha256::digest(&point)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
     }
 
     /// `aisafeguard gen-signing-key`：生成发布签名密钥对（维护者一次性操作）。
@@ -322,7 +326,10 @@ mod signing {
             let point = parse_pub_point(&pub_hex).unwrap();
             assert_eq!(
                 pubkey_fingerprint(&pub_hex).unwrap(),
-                format!("{:x}", Sha256::digest(&point))
+                Sha256::digest(&point)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
             );
         }
     }

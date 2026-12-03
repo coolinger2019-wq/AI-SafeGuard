@@ -362,10 +362,19 @@ fn move_aside(p: &Path, ts: &str) -> anyhow::Result<Option<PathBuf>> {
 }
 
 fn sha256_file(p: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
     let mut f = std::fs::File::open(p)?;
     let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(hex(&h.finalize()))
+    // sha2 0.11 不再为哈希器实现 io::Write（digest 0.11 移除），手动分块喂
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(h.finalize().as_slice()))
 }
 
 fn hex(bytes: &[u8]) -> String {
