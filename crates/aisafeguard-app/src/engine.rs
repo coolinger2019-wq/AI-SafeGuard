@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use aisafeguard_ai::AiClient;
 use aisafeguard_core::config::{AiConfig, AppConfig, DetectConfig};
+use aisafeguard_core::disk;
 use aisafeguard_core::error::{Error, Result};
 use aisafeguard_core::event::{EventBus, SecurityEvent};
 use aisafeguard_core::{now_ts, secrets};
@@ -305,6 +306,11 @@ pub struct MetricsSnapshot {
     pub listeners: Vec<(String, bool)>,
     /// 数据目录 db 文件大小（文件不存在 = 0）
     pub db_size_bytes: u64,
+    /// 数据目录所在分区水位（T2）：已用/总量字节与整数百分比；
+    /// 找不到分区（相对路径/未枚举的挂载点）时全 0
+    pub data_dir_used_bytes: u64,
+    pub data_dir_total_bytes: u64,
+    pub data_dir_used_percent: u64,
     /// XDP 快速层已附加
     pub xdp_attached: bool,
 }
@@ -536,6 +542,9 @@ impl EngineHandle {
         // remote_ip 非空）；分 kind 计数用 count_events_kind_since（since=0 = 全量）
         let (events_total, _) = self.store.totals_all().unwrap_or((0, 0));
         let listeners = self.honeypot.listeners();
+        // 数据目录水位（T2）：每次取样都是当前值；找不到分区时全 0（脚本解析
+        // 不会因缺行/500 中断）
+        let disk_usage = disk::usage(&cfg.data_dir());
         MetricsSnapshot {
             events_total,
             detections_total: self
@@ -588,6 +597,9 @@ impl EngineHandle {
             db_size_bytes: std::fs::metadata(cfg.db_path())
                 .map(|m| m.len())
                 .unwrap_or(0),
+            data_dir_used_bytes: disk_usage.used_bytes,
+            data_dir_total_bytes: disk_usage.total_bytes,
+            data_dir_used_percent: disk_usage.used_percent,
             // XDP 快速层附加状态（与 xdp_status().active 同口径；未启用/非 Linux = false）
             xdp_attached: self.xdp.as_ref().is_some_and(|c| c.fast_active()),
         }
@@ -2330,7 +2342,9 @@ fn same_element(a: &aisafeguard_store::RuleRow, b: &aisafeguard_store::RuleRow) 
     }
 }
 
-/// TTL 到期自动解封：每 60 秒扫一次到期规则，移除防火墙规则并留痕。
+/// 60 秒周期维护（统一心跳）：TTL 到期自动解封并留痕；pending 提案超 7 天
+/// 归档为 dismissed（每日一次）；Linux 入站 IP 选项异常观察（F798 m1）；
+/// 数据目录磁盘水位采样与 >85% 告警（T2，1h 节流）。
 pub fn spawn_expiry_janitor(eng: &Arc<EngineHandle>) {
     let eng = Arc::clone(eng);
     let rt = eng.rt.clone();
@@ -2346,8 +2360,34 @@ pub fn spawn_expiry_janitor(eng: &Arc<EngineHandle>) {
         let mut ipopts = aisafeguard_firewall::ipopts::IpOptsMonitor::new();
         #[cfg(target_os = "linux")]
         let mut ipopts_fail_streak: u32 = 0;
+        // T2 磁盘水位告警节流：进程内计时（重启清零），不发事件时也保持采样
+        let mut last_disk_alert: Option<Instant> = None;
         loop {
             ticker.tick().await;
+            // T2 数据目录磁盘水位：每轮（60s）采样一次，越过 85% 且不在 1h
+            // 节流窗口内才发事件（阈值/窗口硬编码在 core::disk，无配置项）。
+            // level 用 "warn"：severity() 只认 error/warn/info，写 "warning"
+            // 会落到 notice(5)，被默认 warning 阈值的 webhook 过滤掉。
+            let data_dir = eng.config().data_dir();
+            let usage = disk::usage(&data_dir);
+            let now = Instant::now();
+            if disk::should_alert(&usage) && disk::alert_allowed(last_disk_alert, now) {
+                last_disk_alert = Some(now);
+                // 展示用百分比向上取整：85.1% 不能显示成 85%（指标行仍 floor，
+                // 两者口径不同是刻意的——指标要稳定可对比，告警要醒目）
+                let alert_percent =
+                    (u128::from(usage.used_bytes) * 100).div_ceil(u128::from(usage.total_bytes));
+                eng.bus.publish(SecurityEvent::engine(
+                    "warn",
+                    format!(
+                        "数据目录磁盘水位 {}%（已用 {} / {} 字节，{}）：建议清理归档/备份或扩容数据盘",
+                        alert_percent,
+                        usage.used_bytes,
+                        usage.total_bytes,
+                        data_dir.display()
+                    ),
+                ));
+            }
             // F804：pending 超 7 天自动归档转 dismissed（每日一次；终态——
             // 该 IP 再犯会重新产出建议，无需复活旧提案。dismissed 统计因此
             // 真正生效）。评审 #39：积压不收敛的根因是没有超时语义。

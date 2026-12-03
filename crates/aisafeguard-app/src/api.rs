@@ -184,6 +184,9 @@ mod metrics_tests {
             listener_up_total: 1,
             listeners: vec![("rdp".into(), true), ("ssh".into(), false)],
             db_size_bytes: 2048,
+            data_dir_used_bytes: 42_000,
+            data_dir_total_bytes: 100_000,
+            data_dir_used_percent: 42,
             xdp_attached: false,
         };
         let text = render_metrics(&snap);
@@ -198,6 +201,9 @@ mod metrics_tests {
             "bus_lag_total 4",
             "uptime_secs 3600",
             "db_size_bytes 2048",
+            "data_dir_used_bytes 42000",
+            "data_dir_total_bytes 100000",
+            "data_dir_used_percent 42",
             "xdp_attached 0",
             "listener_up_total 1",
             "listener_up{name=\"rdp\"} 1",
@@ -268,6 +274,16 @@ fn render_metrics(m: &crate::engine::MetricsSnapshot) -> String {
     out.push_str(&format!("bus_lag_total {}\n", m.bus_lag_total));
     out.push_str(&format!("uptime_secs {}\n", m.uptime_secs));
     out.push_str(&format!("db_size_bytes {}\n", m.db_size_bytes));
+    // T2 数据目录水位：used/total 字节 + 整数百分比（找不到分区时全 0）
+    out.push_str(&format!("data_dir_used_bytes {}\n", m.data_dir_used_bytes));
+    out.push_str(&format!(
+        "data_dir_total_bytes {}\n",
+        m.data_dir_total_bytes
+    ));
+    out.push_str(&format!(
+        "data_dir_used_percent {}\n",
+        m.data_dir_used_percent
+    ));
     out.push_str(&format!("xdp_attached {}\n", u64::from(m.xdp_attached)));
     out.push_str(&format!("listener_up_total {}\n", m.listener_up_total));
     for (name, up) in &m.listeners {

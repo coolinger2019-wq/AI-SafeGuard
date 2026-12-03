@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod canary;
 pub mod config;
+pub mod disk;
 pub mod error;
 pub mod event;
 pub mod net;

@@ -631,6 +631,26 @@ mod tests {
             .severity(),
             3
         );
+        // T2 磁盘水位告警用 "warn"（4）；"warning" 不在映射表里会落到 notice(5)，
+        // 被默认 warning 阈值的 webhook 静默过滤——两行锁死契约，改映射先改这里。
+        assert_eq!(
+            SecurityEvent::Engine {
+                ts: 0,
+                level: "warn".into(),
+                message: String::new()
+            }
+            .severity(),
+            4
+        );
+        assert_eq!(
+            SecurityEvent::Engine {
+                ts: 0,
+                level: "warning".into(),
+                message: String::new()
+            }
+            .severity(),
+            5
+        );
         assert_eq!(
             SecurityEvent::HoneypotHit {
                 ts: 0,
