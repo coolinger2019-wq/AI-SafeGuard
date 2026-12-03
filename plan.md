@@ -280,7 +280,7 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 | 4 | 磁盘水位/归档（11-28、12-02） | 代码+配置 | **可做**：/api/metrics 加水位数指标 + 85% 告警事件（sysinfo 已在树）；archive_dir 显式化 |
 | 5 | max_snippet_chars 200→800（12-02） | 配置热更 | **可做**：热更后观察 24h 提案转化率与 token 成本 |
 | 6 | telnet shell 关闭（12-02） | 配置+重启 | **可做**：开启 + max_commands=50（与 ssh shell 同栈仿真） |
-| 7 | 凭据 1525 次观测未二次利用（11-27，#53） | 代码 | **MVP 可做**：7d 来源画像（尝试数/用户名复用/熵）进 StatusReport+API，先观测不自动封 |
+| 7 | 凭据 1525 次观测未二次利用（11-27，#53） | 代码 | **MVP 可做**：30d 来源画像（尝试数/用户名复用）进 StatusReport+API，先观测不自动封（T1 复核：7d 样本 top3 占 81.4%、231/256 仅 1 次，30d 才够复用画像） |
 | 8 | notify.url 空 / xdp native（11-26、11-27） | — | **不可执行**：#46 等用户给 webhook；#52 已决定 skb 观察期 |
 
 ## 任务（每波 2 个 subagent，独立 code-reviewer 审查，问题修后提交）
@@ -290,9 +290,10 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   磁盘增长与归档现状 → 结构化结论 + 建议参数值。验收：数字可复算、结论可执行
 - **T2 磁盘水位告警（code）**：/api/metrics 增 data_dir used/total/percent；
   >85% 发 engine warning 事件（1h 节流）；单测。验收：双平台编译 + metrics 测试
-- **T3 凭据情报 MVP（code，#53）**：store 聚合 credential_observed（7d）→
+- **T3 凭据情报 MVP（code，#53）**：store 聚合 credentials 表（30d，非 credential_observed
+  事件——该表是 0600 独立库且已有 (remote_ip,ts)/(username) 索引）→
   来源 IP 画像（尝试数、用户名去重、跨源用户名复用）；进 StatusReport + /api/status；
-  仅观测不自动封。验收：查询单测 + 空库/边界
+  仅观测不自动封；60s TTL 缓存 + 失败负缓存。验收：查询单测 + 空库/边界
 - **T4 配置修正（VPS）**：max_snippet_chars 200→800（热更）；telnet_enabled=true +
   max_commands=50（重启）；store.archive_dir 显式 `/var/lib/aisafeguard/archive`
   （重启）；先备份 config，重启后验证 12/12 监听 + 哈希链连续 + 配置生效，留回滚
@@ -308,3 +309,53 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - Wave 3：T5（依 T1/T3 结果）→ T6（依全部结果）——顺序执行
 - 审查：每个任务完成后派独立 code-reviewer；代码类审 diff/单测，运维类审配置
   diff/验证证据/回滚路径；发现问题修复后由我复核再提交
+
+## 执行结果（2026-12-03，全部经独立审查）
+
+- **T1 数据归因**（VPS 只读 + 独立复算通过）：日限语义 = 滚动 24h 内**仍存活**的
+  origin=ai 规则数（非每日新建数）；pending 221 中 148（67%）以日限为第一失败门，
+  其中 97 条证据已达标；回放 cap60 解锁 95（历史反事实）、**当前立即回扫上限仅
+  约 36-38**（证据 24h 老化）；F802=20 无漏网（峰值≥20 的 29 个来源 29/29 均
+  detection+7d 内封禁，100+ 慢速桶峰值最大 11）；[detect.rules] path=""、全库 0 条
+  sid 命中（开 auto_block 为空操作）；磁盘 792M/41%、DB 3.06MB/天、归档未触发正常
+  （最早事件 62 天 < retention 180）。**14d 均值修正为 4,832 条/天**（原 4,738 把
+  06:00 起的不完整日计入，误差 2%）
+- **T2 磁盘水位告警** ✅ e742af7：core::disk（u128/最长挂载点/字节级 85%/1h 节流）
+  + /api/metrics 三指标 + 60s housekeeping 告警（warn 契约测试锁死）。审查 PASS
+  （P0-P2 零，P3 全修）。**代码待发版生效**
+- **T3 凭据观测画像** ✅ 8072ad6：发现并复用既有 0600 独立 credentials 表，30d 聚合
+  （来源 attempts/去重用户名、用户名跨源复用、汇总）+ StatusReport.credential_profile
+  + /api/status；60s TTL 缓存 + 失败负缓存（GUI 2s/Web 3s 轮询不扫库不刷日志）；
+  仅观测。审查有条件 PASS → P1/P2/P3 全修。**代码待发版生效**
+- **T4+T5 VPS 配置批次** ✅ 06:54 UTC 一次重启完成 4 项：max_snippet_chars
+  200→800；auto_apply_max_per_day 20→30（实测历史 24h 活规则峰值 **20**，30 = 50%
+  余量；T1 回放的 24 是 cap60 反事实值，记录以实测为准）；telnet_enabled=true
+  （2323 转「中交互」）；archive_dir 显式化（与隐式默认同路径，零行为变化）。
+  备份 `config.toml.bak-20261203-065402`；重启 4s 就绪、11/11 监听 all running、
+  verify-log 276593/276593、journal 无告警。独立核验通过。**核验更正**：pending
+  221→211——启动后首轮分析回扫补应用 10 条，证明 cap=30 已生效；额度已饱和
+  30/30，首个空位 2026-12-03 07:47:23 UTC 释放（预期行为）
+- **T6 回扫饥饿修复** ✅ 487ddf7：list_proposals_before 游标分页（id<before，
+  ORDER BY id DESC）+ PROPOSAL_COLS/统一行映射（消除 get_proposal severity/action
+  换序复用陷阱）+ engine 翻页直到穷尽（200/页、100 页防呆+1 条探针消除边界误报、
+  查询失败显式 warn）。测试锁死跨页覆盖/MockFirewall 无副作用/fed 排除/循环防挂死。
+  审查 PASS（P0-P2 零，P3 全修）。**代码待发版生效**
+
+## 本批遗留（后续排期）
+
+- **fed.rs:2730 同型饥饿（休眠路径）**：`list_proposals(None,100)` + `id>last` 游标，
+  推送停滞期积压 >100 条会永久漏推；fed 重新启用前必须改升序游标查询。
+  fed.rs:2662 为尽力而为上报，可留待
+- **SSH 凭据证据盲区**：176.53.159.196 有 1249 次 honeypot_hit/credential_observed，
+  但 honeypot_hit.payload 全空 → 证据通道 b 永不满足，cap/阈值调整均无效。若要覆盖
+  慢速 SSH 撞库，需评估把 credential_observed 计入证据通道（属放宽自动封，需单独
+  风险评估后再做）
+- **慢速高总量检测**：100+ 命中桶 600s 峰值最大 11，F802 覆盖不到；候选
+  「24h≥100 或 1800s≥30」慢窗规则（比下调 F802 对症，勿盲降阈值）
+- **提案分页/筛选（展示层）**：/api/proposals 与 GUI 固定最新 100 条，pending 221 时
+  界面不可见 121 条；可复用 list_proposals_before 做分页/状态筛选
+- **安全备忘（既有）**：`/var/lib/aisafeguard/api-token` 0644 + 父目录 0755，本机
+  任意用户可读 Bearer token 调回环管理 API，建议改 0600；0 字节历史残留
+  `aisafeguard.db?mode=ro`（10-19）可清理；backups 4 套 622MB 建议保留 2-3 套
+- **cap 观察**：30 是否足够、07:47 后回扫是否继续消化，24-48h 后看
+  proposals_pending 与 ai_runs 回扫计数再定（60 为备选 headroom）
