@@ -2,6 +2,45 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.9.3] - 2026-12-03
+
+> 自审未决项处置批次（12-02/12-03 两轮评估）：可观测性补齐 + 误报反馈闭环 +
+> 高危提案防静默 + 回扫饥饿修复。本版不含检测算法变更；VPS 侧配置调整
+> （detect TTL 3d、日限 30、snippet 800、telnet shell、archive 显式）已先行生效。
+
+### 新增
+
+- **磁盘水位可观测 + 告警**：/api/metrics 增 data_dir_used_bytes/total/percent；
+  使用率 >85% 发 engine warn 事件（1h 节流）；sysinfo disk 特性（lockfile 新增
+  objc2-io-kit 仅 macOS 目标条件依赖，Win/Linux 构建树不变）
+- **凭据观测画像**：/api/status 增 credential_profile（30d 聚合：来源 attempts/
+  去重用户名、用户名跨源复用、汇总；60s TTL 缓存 + 失败负缓存；仅观测不自动封）
+- **按 listener 产出统计**：/api/metrics 增 fp_marks_7d 与 listener_hits/credentials/
+  blocks_7d（label 转义；blocks 基于 firewall_add 事件按目标端口归组，任意端口/
+  来源级计 other）；/api/status 增 listener_stats
+- **驳回原因与误报闭环**：proposals 增 dismissed_reason；驳回 API 收
+  `{"reason": "...", "false_positive": false}`；误报走 IP 级抑制（先误报后驳回，
+  可幂等重试）；Web 单条/批量驳回必填原因，GUI 驳回弹窗
+- **高危提案不再静默归档**：超时归档只清 low/medium，high/critical 保留待人工
+  （每日 warn 事件）；/api/metrics 增 proposals_pending_high_critical
+
+### 修复
+
+- **存量回扫饥饿**：pending>200 时最老条目永不回扫——游标分页覆盖全部（200/页、
+  100 页防呆 + 探针避免边界误报、查询失败显式告警）
+- **Linux headless API token 权限**：创建即 0600（OpenOptions mode + 兜底
+  set_permissions），既有文件读取时幂等收紧，失败拒绝启动
+
+### 升级注意
+
+- **dismiss API 改收 JSON body**：`POST /api/proposals/{id}/dismiss` 需要
+  `{"reason":"..."}`（无 body/空原因返回 400）；GUI/Web 已同步，脚本调用需更新
+- /api/status 与 /api/metrics 仅增字段/行，不破坏既有行解析
+- **高危提案长期留在 pending**（人工队列语义）：其同 IP+端口的新提案会被
+  pending 去重抑制，建议尽快 triage；提案分页/筛选在后续版本（当前 API/GUI
+  仍只显示最新 100 条）
+- Windows 版构建树与行为不变；musl Linux 产物仍为 headless（18.x MB 级）
+
 ## [0.9.2] - 2026-12-02
 
 > 0.9 主题 B 收官件：gui feature gate 落地（P2-10 重评估结论），Linux 产物形态
