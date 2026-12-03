@@ -403,3 +403,59 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - Wave 2：T3（code）∥ T4（VPS 配置）——介质不冲突；T4 用 T1 结论
 - Wave 3：T5 发版（repo+CI+部署）→ T6 收尾（顺序）
 - 每个任务后独立 code-reviewer；修复后提交；发版前最终门禁
+
+## 执行结果（2026-12-03 第二批）
+
+- **T1b 数据评估（含独立复核，有条件通过）**：①「驳回 1071」= 19 次超时归档
+  合计（10-24~11-11），人工驳回 0、fp_marks=0 是无人标记——自审该论据撤回；
+  ②honey=3 会拦 39/286（13.6%，35 medium+4 high；其中 2 条确认 Docker API 枚举、
+  1 条 MCP 可疑、1 条 RDP/Censys 扫描器），不解决 210 条积压（155 条无证据），
+  维持 2；③封禁抖动：14d 重封 IP 114（排除 5 条 feodo），存活中位 1h、重犯返回
+  中位 ~3.2h，3d 覆盖 ~93% 观测返回；④**到期时点修正**：sweep 每日 00:00 UTC，
+  12-04 00:00 起分批（6/54/39…），12-11 前清完；⑤`[detect].ttl_secs` 只影响
+  detection 自动封禁（AI 阶梯不受影响，真实回放 3d≈157/7d≈234 条规则）
+- **T2b 按 listener 产出统计** ✅ 14cdb46：7d hits/credentials 按 listener、
+  blocks 按 firewall_add 目标端口（规则删除后仍计数；来源级/任意端口归 other）、
+  fp_marks_7d、label 转义、监听器名校验（空/重名/保留名）、60s 共享缓存（失败
+  负缓存返回稳定 0 行）
+- **T3 驳回原因 + 误报闭环** ✅ 4d85d32：dismissed_reason（CREATE/ALTER 双同步）、
+  API 收 `{reason,false_positive}`、原因统一规范化（控制符/200 截断/空拒绝）、
+  **IP 级抑制**（先误报后驳回、可幂等重试、先 IP 级再标不降级）、无来源 IP 显式
+  报错、Console/Remote 契约同步、GUI Modal/Web prompt+confirm
+- **T3b 高危提案保留 + token 0600** ✅ 61c6ab8：超时归档改 allowlist 只清
+  low/medium，high/critical 保留待人工（每日 warn，preserved 与归档严格互补；
+  未知 severity 保留）；`proposals_pending_high_critical` 指标；Linux headless
+  token 创建即 0600 + 读取路径对既有文件幂等收紧（失败拒绝启动）
+- **T4 VPS 策略** ✅：`[detect].ttl_secs` 86400→259200、feodo intel 259200→604800；
+  独立核验 PASS（2 行 diff、11/11、验链、pending 210 无损；新规则实测 TTL
+  259200）。观察项：feodo 旧规则 12-03 23:02 到期后按 7d 重建（小时级刷新
+  空窗 <1h）；3d 首/二犯滞留为原 3 倍，7 天内看 fp/人工提前解封
+- **VPS 卫生** ✅：删除 0 字节历史残留（主库 inode/size/mtime 不变、quick_check
+  ok）；api-token 0644→0600（内容不变；`nobody` 读取被拒；重启不会重置）；
+  backups 4 套 622MB 在 keep-5 策略内不动。披露：核验时一次性把 Bearer 发到
+  8000 蜜罐，捕获 header 已掩码 `Authorization: ***`，未落库
+- **v0.9.3 发版与部署** ✅ 2026-12-03：tag v0.9.3 → build workflow 成功（release
+  job 首次实跑 download-artifact@v8 / action-gh-release@v3，9 个资产含 3 个
+  ECDSA .sig）；deploy.sh 8/8（快照 pre-20261203-175811、v0.9.3 active、verify-log
+  276998/276998、12 监听口）；上线验证：11/11 listener、data_dir 43%、
+  proposals_pending_high_critical 46、fp_marks_7d 0、listener 三列、30d
+  credential_profile（5754 条/2290 IP/209 用户名/top10）
+
+## 第二批遗留（后续排期）
+
+- **notify.url 仍空（#46 阻塞）**：自动封禁与高危保留无人值守，等用户给 webhook
+- **intel 误报缺口**：`apply_intel_source` 不检查 active_fp，`mark_false_positive`
+  只删 engine/ai 规则不删 intel 规则——feodo TTL 7d 会放大暴露；建议加 active_fp
+  门槛或运维手册写明人工删 intel 规则
+- **feed 下线条目残留**：intel 只在 expires 时清理，不随 feed 消失删除；7d TTL
+  下最多延长 4 天
+- **高危 pending 去重副作用**：保留的 high/critical 会使 `pending_proposal_exists`
+  永久压制同 IP+端口的新提案；需提案分页/人工 triage 落地后重评去重口径
+- **提案分页/筛选**：/api/proposals 与 GUI 仍只显示最新 100 条（T6 的
+  list_proposals_before 可直接复用）
+- **SSH 凭据证据盲区**：payload=0 的高频撞库源（如 176.53.159.196）不进证据
+  通道；评估 credential_observed 计入证据或慢窗检测（24h≥100/1800s≥30）
+- **配置/规则细节**：config.toml 及备份 755（现无密钥，后续可收紧）；
+  active_rule_exists 不过滤 expires_ts（<1 tick 竞态）；honey 分档需代码
+- **cap 观察**：保持 30；12-04 00:00 首次按新归档策略 sweep（只清 low/medium），
+  观察 pending/回扫/fp 后再定是否 40-45
