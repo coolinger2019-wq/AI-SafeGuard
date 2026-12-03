@@ -1575,6 +1575,101 @@ fn rt_wait_ctrl_c(bundle: &EngineBundle) -> anyhow::Result<()> {
     })
 }
 
+/// 把已有 token 文件的权限收紧到 0600（仅属主可读写）。
+///
+/// 读取路径也走这里：升级自旧版本的 0644 文件在命中时被就地收紧。失败带路径
+/// 上下文向上抛（fail-fast——不带着同机其他用户可读的 token 继续跑）。
+#[cfg(not(windows))]
+fn enforce_api_token_perm(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("API token 权限收紧失败: {path:?}"))
+}
+
+/// 写入 token 文件并收紧到 0600。
+///
+/// 创建即 0600（`OpenOptionsExt::mode`，消除 write 后 chmod 的暴露窗口），随后
+/// `set_permissions` 兜底「文件此前已存在且 mode 不对」的场景；收紧失败删除
+/// 刚写入的文件再报错，不留半成品。
+#[cfg(not(windows))]
+fn write_api_token_file(path: &Path, token: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("API token 写入失败: {path:?}"))?;
+    file.write_all(token.as_bytes())
+        .with_context(|| format!("API token 写入失败: {path:?}"))?;
+    drop(file);
+    if let Err(e) = enforce_api_token_perm(path) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod token_file_tests {
+    use super::{load_or_create_token, write_api_token_file};
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn tmp_data_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aisafeguard-token-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// 创建路径：文件从创建起就是 0600，内容正确。
+    #[test]
+    fn write_api_token_file_creates_0600() {
+        let dir = tmp_data_dir("write");
+        let path = dir.join("api-token");
+        write_api_token_file(&path, "tok-123").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "tok-123");
+        assert_eq!(mode_of(&path), 0o600, "token 文件必须 0600");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 读取路径：旧版本遗留的 0644 文件在命中时被收紧，内容不变。
+    #[test]
+    fn load_or_create_token_tightens_existing_0644() {
+        let dir = tmp_data_dir("load");
+        let path = dir.join("api-token");
+        std::fs::write(&path, "existing-token").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(mode_of(&path), 0o644, "预置旧版本 0644 文件");
+
+        let token = load_or_create_token(&dir).unwrap();
+        assert_eq!(token, "existing-token", "命中已有 token 不重写");
+        assert_eq!(mode_of(&path), 0o600, "读取路径必须就地收紧权限");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "existing-token",
+            "只 chmod，不改内容"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// 本地 API token 存凭据管理器（AISafeGuard/api-token），内嵌模式使用。
 /// 服务模式不用此函数（token 发布为 ProgramData 文件，见 run_engine_until_stop）。
 // Windows 走凭据管理器（data_dir 仅 Linux 分支使用），平台分支各自以块值为返回
@@ -1617,6 +1712,8 @@ fn load_or_create_token(data_dir: &Path) -> anyhow::Result<String> {
         if let Ok(t) = std::fs::read_to_string(&p) {
             let t = t.trim().to_string();
             if !t.is_empty() {
+                // 升级自旧版本的文件可能仍是 0644：命中即收紧，失败中止启动。
+                enforce_api_token_perm(&p)?;
                 return Ok(t);
             }
         }
@@ -1625,10 +1722,8 @@ fn load_or_create_token(data_dir: &Path) -> anyhow::Result<String> {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        std::fs::write(&p, &token)?;
-        tracing::info!(
-            "API token 写入 {p:?}（Linux 0.2 无凭据管理器后端，请确保目录仅本用户/管理员可读）"
-        );
+        write_api_token_file(&p, &token)?;
+        tracing::info!("API token 写入 {p:?}（权限已收紧为 0600，仅属主可读写）");
         Ok(token)
     }
 }

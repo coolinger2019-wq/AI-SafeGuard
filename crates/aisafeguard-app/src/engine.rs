@@ -500,6 +500,8 @@ pub struct MetricsSnapshot {
     /// 防火墙规则中来源=检测引擎（origin=engine）的条数
     pub auto_block_total: i64,
     pub proposals_pending: i64,
+    /// pending 中 high/critical 条数（全量口径：含超期保留项与未超期项）
+    pub proposals_pending_high_critical: i64,
     pub suggestions_pending: i64,
     /// 事件总线累计丢失事件数（证据空窗；重启清零）
     pub bus_lag_total: u64,
@@ -842,6 +844,7 @@ impl EngineHandle {
                 .filter(|r| r.origin == "engine")
                 .count() as i64,
             proposals_pending: self.store.count_proposals("pending").unwrap_or(0),
+            proposals_pending_high_critical: self.store.count_pending_high_critical().unwrap_or(0),
             // 与评审页同一 list_suggestions(200) 口径（自审按日去重，pending 不会堆积到上限）
             suggestions_pending: self
                 .store
@@ -2645,6 +2648,27 @@ fn same_element(a: &aisafeguard_store::RuleRow, b: &aisafeguard_store::RuleRow) 
     }
 }
 
+/// 超时归档结果 → 事件告警（level, message）。三分支：全 0 静默（不刷事件）；
+/// 有保留（preserved>0）用 warn 让 high/critical 人工队列积压可见；否则 info
+/// 沿用原归档文案。纯函数，单测直接断言三个分支。
+fn sweep_notice(dismissed: usize, preserved: usize) -> Option<(&'static str, String)> {
+    if dismissed == 0 && preserved == 0 {
+        return None;
+    }
+    if preserved > 0 {
+        return Some((
+            "warn",
+            format!(
+                "提案超时归档：{dismissed} 条 low/medium 自动转 dismissed；{preserved} 条 high/critical 超 7 天保留待人工处理"
+            ),
+        ));
+    }
+    Some((
+        "info",
+        format!("提案超时归档：{dismissed} 条 pending 超 7 天自动转 dismissed"),
+    ))
+}
+
 /// 60 秒周期维护（统一心跳）：TTL 到期自动解封并留痕；pending 提案超 7 天
 /// 归档为 dismissed（每日一次）；Linux 入站 IP 选项异常观察（F798 m1）；
 /// 数据目录磁盘水位采样与 >85% 告警（T2，1h 节流）。
@@ -2691,20 +2715,25 @@ pub fn spawn_expiry_janitor(eng: &Arc<EngineHandle>) {
                     ),
                 ));
             }
-            // F804：pending 超 7 天自动归档转 dismissed（每日一次；终态——
-            // 该 IP 再犯会重新产出建议，无需复活旧提案。dismissed 统计因此
-            // 真正生效）。评审 #39：积压不收敛的根因是没有超时语义。
+            // F804：pending 超 7 天自动归档（每日一次；终态——该 IP 再犯会
+            // 重新产出建议，无需复活旧提案。dismissed 统计因此真正生效）。
+            // 自审 12-03：allowlist 只归档 low/medium；其余 severity 超期保留在
+            // pending 等人工处理（人工队列语义），有保留时用 warn 事件告警。
             let today = (now_ts() / 86400).to_string();
-            if eng.store.get_meta("pending_sweep_day").ok().flatten().as_deref() != Some(&today)
-                && let Ok(n) = eng.store.sweep_expired_pending(7 * 86400)
-            {
-                if n > 0 {
-                    eng.bus.publish(SecurityEvent::engine(
-                        "info",
-                        format!("提案超时归档：{n} 条 pending 超 7 天自动转 dismissed"),
-                    ));
+            if eng.store.get_meta("pending_sweep_day").ok().flatten().as_deref() != Some(&today) {
+                // Err 保持原语义：不写 pending_sweep_day，60s 后下一轮自动重试
+                // （失败日不能标记为「已扫」，否则当天不再尝试）。
+                match eng.store.sweep_expired_pending(7 * 86400) {
+                    Ok((dismissed, preserved)) => {
+                        if let Some((level, message)) = sweep_notice(dismissed, preserved) {
+                            eng.bus.publish(SecurityEvent::engine(level, message));
+                        }
+                        let _ = eng.store.set_meta("pending_sweep_day", &today);
+                    }
+                    Err(e) => tracing::warn!(
+                        "提案超时归档失败（未写 pending_sweep_day，下一轮重试）: {e}"
+                    ),
                 }
-                let _ = eng.store.set_meta("pending_sweep_day", &today);
             }
             #[cfg(target_os = "linux")]
             {
@@ -3989,6 +4018,30 @@ impl Drop for AiRunningGuard {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// P3-4：归档告警三分支——全 0 静默、纯归档 info、有保留 warn。
+    #[test]
+    fn sweep_notice_three_branches() {
+        assert!(sweep_notice(0, 0).is_none(), "无变更不刷事件");
+
+        let (level, message) = sweep_notice(3, 0).unwrap();
+        assert_eq!(level, "info");
+        assert_eq!(
+            message,
+            "提案超时归档：3 条 pending 超 7 天自动转 dismissed"
+        );
+
+        let (level, message) = sweep_notice(2, 4).unwrap();
+        assert_eq!(level, "warn");
+        assert_eq!(
+            message,
+            "提案超时归档：2 条 low/medium 自动转 dismissed；4 条 high/critical 超 7 天保留待人工处理"
+        );
+
+        // 纯保留（当天没有 low/medium 可归档）同样要 warn
+        let (level, _) = sweep_notice(0, 1).unwrap();
+        assert_eq!(level, "warn");
+    }
 
     /// F793 同元素判定：同 IP+方向+粒度交叠才共享元素；IP 级与端口级互不干扰。
     #[test]

@@ -177,6 +177,7 @@ mod metrics_tests {
             credential_observed_total: 5,
             auto_block_total: 3,
             proposals_pending: 2,
+            proposals_pending_high_critical: 1,
             suggestions_pending: 1,
             bus_lag_total: 4,
             uptime_secs: 3600,
@@ -203,6 +204,7 @@ mod metrics_tests {
             "credential_observed_total 5",
             "auto_block_total 3",
             "proposals_pending 2",
+            "proposals_pending_high_critical 1",
             "suggestions_pending 1",
             "bus_lag_total 4",
             "uptime_secs 3600",
@@ -244,11 +246,16 @@ mod metrics_tests {
     /// T2 空快照：新指标行必须在且为 0；无 listener 数据时不出逐 listener 行
     /// （脚本按行取值不因缺行中断）。
     #[test]
-    fn metrics_empty_snapshot_has_zero_fp_marks() {
+    fn metrics_empty_snapshot_has_zero_key_lines() {
         let text = render_metrics(&MetricsSnapshot::default());
         assert!(
             text.lines().any(|l| l == "fp_marks_7d 0"),
             "缺少 fp_marks_7d 0:\n{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l == "proposals_pending_high_critical 0"),
+            "缺少 proposals_pending_high_critical 0:\n{text}"
         );
         assert!(
             !text.contains("listener_hits_7d"),
@@ -376,6 +383,10 @@ fn render_metrics(m: &crate::engine::MetricsSnapshot) -> String {
         ("credential_observed_total", m.credential_observed_total),
         ("auto_block_total", m.auto_block_total),
         ("proposals_pending", m.proposals_pending),
+        (
+            "proposals_pending_high_critical",
+            m.proposals_pending_high_critical,
+        ),
         ("suggestions_pending", m.suggestions_pending),
     ] {
         out.push_str(&format!("{name} {value}\n"));

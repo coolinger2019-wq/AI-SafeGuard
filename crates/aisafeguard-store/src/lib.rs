@@ -1122,12 +1122,12 @@ mod tests {
         assert!(store.fp_history_exists("203.0.113.9").unwrap());
         assert!(!store.fp_history_exists("203.0.113.10").unwrap());
 
-        // F804 归档：7 天前创建的 pending → dismissed；applied 不受影响
+        // F804 归档：7 天前创建的 low/medium pending → dismissed；fresh/applied 不受影响
         let old = store
             .insert_proposal(
                 "ai",
                 "block",
-                "high",
+                "medium",
                 "in",
                 "tcp",
                 "203.0.113.7",
@@ -1164,7 +1164,11 @@ mod tests {
                 [old],
             )
             .unwrap();
-        assert_eq!(store.sweep_expired_pending(7 * 86400).unwrap(), 1);
+        assert_eq!(
+            store.sweep_expired_pending(7 * 86400).unwrap(),
+            (1, 0),
+            "low/medium 归档；fresh 的 high 尚未超期"
+        );
         let statuses: Vec<String> = store
             .list_proposals(None, 10)
             .unwrap()
@@ -1195,6 +1199,114 @@ mod tests {
         assert!(f.hits >= 1);
         assert!(!f.top_listeners.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 自审 12-03：超时扫除是 allowlist——只有 low/medium 自动归档；
+    /// high/critical 与空串/未知 severity 全部保留为人工队列。preserved 是
+    /// 超期子集，count_pending_high_critical 是全量 pending（口径不同）。
+    #[test]
+    fn sweep_preserves_non_low_medium_for_manual_review() {
+        let store = tmp_store("sweep-severity");
+        let ins = |severity: &str| {
+            store
+                .insert_proposal(
+                    "ai",
+                    "block",
+                    severity,
+                    "in",
+                    "tcp",
+                    "203.0.113.5",
+                    None,
+                    None,
+                    "r",
+                    "a",
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap()
+        };
+        let low = ins("low");
+        let medium = ins("medium");
+        let high = ins("high");
+        let critical = ins("critical");
+        let fresh = ins("high"); // 新鲜 pending：任何 severity 都不该动
+        let dismissed = ins("critical");
+        // 脏数据/未来新增 severity：不在 allowlist 内，默认保留（fail-safe）
+        let unknown_case = ins("High");
+        let empty_severity = ins("");
+        store
+            .set_proposal_status(dismissed, "dismissed", None)
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "aisafeguard-test-sweep-severity-{}",
+            std::process::id()
+        ));
+        let tamper = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+        tamper
+            .execute(
+                "UPDATE proposals SET created_ts = 1000
+                 WHERE id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                [
+                    low,
+                    medium,
+                    high,
+                    critical,
+                    dismissed,
+                    unknown_case,
+                    empty_severity,
+                ],
+            )
+            .unwrap();
+        // 指标只数 lowercase high/critical 且 pending = high + critical + fresh；
+        // "High"/空串/dismissed 均不计
+        assert_eq!(store.count_pending_high_critical().unwrap(), 3);
+
+        assert_eq!(
+            store.sweep_expired_pending(7 * 86400).unwrap(),
+            (2, 4),
+            "low/medium 归档；high/critical/未知 severity 保留"
+        );
+        assert_eq!(
+            store.get_proposal(low).unwrap().unwrap().status,
+            "dismissed"
+        );
+        assert_eq!(
+            store.get_proposal(medium).unwrap().unwrap().status,
+            "dismissed"
+        );
+        assert_eq!(
+            store.get_proposal(high).unwrap().unwrap().status,
+            "pending",
+            "high 保留待人工"
+        );
+        assert_eq!(
+            store.get_proposal(critical).unwrap().unwrap().status,
+            "pending",
+            "critical 保留待人工"
+        );
+        assert_eq!(
+            store.get_proposal(unknown_case).unwrap().unwrap().status,
+            "pending",
+            "未知 severity \"High\" 不在 allowlist，保留"
+        );
+        assert_eq!(
+            store.get_proposal(empty_severity).unwrap().unwrap().status,
+            "pending",
+            "空 severity 不在 allowlist，保留"
+        );
+        assert_eq!(
+            store.get_proposal(fresh).unwrap().unwrap().status,
+            "pending",
+            "未超期不受影响"
+        );
+        assert_eq!(
+            store.get_proposal(dismissed).unwrap().unwrap().status,
+            "dismissed",
+            "非 pending 不受扫除影响"
+        );
+        assert_eq!(store.count_pending_high_critical().unwrap(), 3);
     }
 
     #[test]

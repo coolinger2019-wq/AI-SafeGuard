@@ -57,9 +57,10 @@ AI-SafeGuard 0.2.0 headless 运行中
   数据目录: "/home/<你>/.local/share/aisafeguard"
 ```
 
-> **Linux 0.2 的 token 存放**：无凭据管理器后端，token 落在数据目录的
-> `api-token` 文件（`sudo cat ~/.local/share/aisafeguard/api-token`）。目录默认仅本用户可读；
-> 多用户机器请自行收紧（`chmod 600`）。AI Key 一律走环境变量 `AISAFEGUARD_AI_KEY`。
+> **Linux 的 token 存放**：无凭据管理器后端，token 落在数据目录的
+> `api-token` 文件（`sudo cat ~/.local/share/aisafeguard/api-token`）。文件权限固定为
+> `0600`（仅属主可读写；启动时对既有的旧文件同样收紧，收紧失败则拒绝启动）。
+> AI Key 一律走环境变量 `AISAFEGUARD_AI_KEY`。
 
 另开一个终端做后续验证：
 

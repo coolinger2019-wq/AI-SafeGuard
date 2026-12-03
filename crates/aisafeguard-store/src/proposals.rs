@@ -220,6 +220,20 @@ impl Store {
             .map_err(|e| Error::Store(e.to_string()))
     }
 
+    /// pending 中 severity 为 high/critical 的条数（/api/metrics 人工队列水位）。
+    /// 全量口径：不限创建时间（含超期保留项与未超期项）；未知 severity
+    /// （如大小写拼错的 "High"）不计入，与超时扫除的保留集合不完全相同。
+    pub fn count_pending_high_critical(&self) -> Result<i64> {
+        self.lock()?
+            .query_row(
+                "SELECT COUNT(*) FROM proposals
+                 WHERE status = 'pending' AND severity IN ('high', 'critical')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| Error::Store(e.to_string()))
+    }
+
     pub fn set_proposal_status(
         &self,
         id: i64,
@@ -235,17 +249,36 @@ impl Store {
         Ok(())
     }
 
-    /// F804：超期未决提案自动归档转 dismissed（带事件留痕由调用方发布）。
-    pub fn sweep_expired_pending(&self, older_than_secs: i64) -> Result<usize> {
+    /// F804：超期未决提案自动归档，allowlist 只处置 low/medium（自审 12-03 修订）。
+    ///
+    /// 创建时间早于 cutoff（now - older_than_secs）的 pending 中，low/medium
+    /// 转 dismissed；其余 severity（high/critical 以及未知/拼错值）一律保留在
+    /// pending 等人工处理——allowlist 而非 denylist：将来新增 severity 或脏数据
+    /// 默认落在人工队列，绝不静默清掉。返回 `(dismissed, preserved)`：归档条数
+    /// 与超期保留条数（severity NOT IN ('low','medium')；severity 列 NOT NULL，
+    /// 两条 SQL 严格互补）。同一把锁内执行，计数与归档同一时点、同一 cutoff
+    /// （事件留痕由调用方发布）。
+    pub fn sweep_expired_pending(&self, older_than_secs: i64) -> Result<(usize, usize)> {
         let cutoff = aisafeguard_core::now_ts() - older_than_secs;
-        let n = self
-            .lock()?
+        let conn = self.lock()?;
+        let dismissed = conn
             .execute(
-                "UPDATE proposals SET status = 'dismissed' WHERE status = 'pending' AND created_ts < ?1",
+                "UPDATE proposals SET status = 'dismissed'
+                 WHERE status = 'pending' AND created_ts < ?1
+                   AND severity IN ('low', 'medium')",
                 params![cutoff],
             )
             .map_err(|e| Error::Store(e.to_string()))?;
-        Ok(n)
+        let preserved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM proposals
+                 WHERE status = 'pending' AND created_ts < ?1
+                   AND severity NOT IN ('low', 'medium')",
+                params![cutoff],
+                |r| r.get(0),
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        Ok((dismissed, preserved as usize))
     }
 
     /// F804：近 since 秒已应用提案随机抽样 n 条（每日评审桥复核用）。
