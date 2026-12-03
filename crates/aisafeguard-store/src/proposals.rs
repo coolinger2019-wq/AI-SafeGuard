@@ -25,7 +25,6 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn insert_proposal(
         &self,
         model: &str,
