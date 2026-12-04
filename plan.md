@@ -595,3 +595,47 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - Wave 3：T5d 答复（依 T1d）→ T6d 发版部署（顺序）
 - Wave 4：T7d 收尾
 - 每个任务后独立 code-reviewer；修复后按显式路径提交
+
+## 执行结果（2026-12-05 第四批）
+
+- **12-04 自审 74-78 全部答复（suggestions pending 归零）**：当前 31 completed /
+  13 rejected / 1 adopted（notify 待 webhook）。关键裁决：
+  #74 前提不成立——全量 dismissed 1075 条经复核全部是超时自动归档（人工驳回 0、
+  fp_feedback 0），v0.9.3 已上线驳回原因+FP 闭环；#75 cap 保持 30（活规则语义）；
+  #76 TTL 保持 3d；#77 现有豁免 IP 为运营者家出口（近 7d 零活动；该豁免只作用于
+  AI 路径，检测器仍会封，如需保护应加 detect.exempt_ips）；#78 capture enforce
+  维持关闭（复核发现会自封本机 IPv6、观察到未配置的 202.91.32.x 目标、70% 扫描源
+  为云 ASN、预计新增 40-95 规则/天；driver_sha256 Linux 不适用）
+- **T1d 凭据证据通道评估**：若把 credential_observed≥3/24h 计入证据，当前仅新增
+  4 条提案/2 个 IP（176.53.159.196、80.94.95.118），7d 增量约 2 IP/周；cap 饱和时
+  净新增封禁为 0。**决定暂不扩通道**，改为手动作业：已应用 3 条高价值提案
+  （176.53.159.196 全端口 24h；80.94.95.118 端口 22 24h + 全端口 1h）；3387 保留
+  人工队列（被全端口规则覆盖）
+- **T2d 情报安全 bundle** ✅ da18048（合并提交）：apply_intel_source 增 IP 级
+  active_fp 门槛（fp_skipped 计数）；成功拉取后按源清理下线条目（TEMP 表分批、
+  失败不清库、空/垃圾响应跳过并 warn、IP 规范化/去重）；active_rule_exists 过滤
+  expires_ts；mark_false_positive 即时解封 intel 规则；拒绝保留源名；rules
+  remote_ip 索引
+- **T3d GUI 提案分页** ✅ da18048：状态筛选 + 游标加载更多（+1 探针判到底、
+  500 上限、失败提示、Tab 感知刷新、非 pending 只读）
+- **T5d 权限根治** ✅ da18048：deploy.sh 快照 umask 0700/文件 0600 分层兜底；
+  AppConfig save OpenOptions 0600 + 新建配置目录 0700（空 parent/既有目录边界）
+- **T4d VPS 权限收紧** ✅：config 与备份 600、backups 树 700；主库/WAL/SHM
+  补刀 600（非 root 拒读）；清理核验产生的快照辅助文件
+- **v0.9.5 发版与部署** ✅ 2026-12-05：tag → build/release 成功；deploy.sh 8/8
+  （新快照 pre-20261205-012208 目录 700/文件 600 实测、verify-log 283429/283429、
+  12 监听口）；v0.9.5 active、11/11、proposals_pending 242（high/critical 52）、
+  ai_rules_live_24h 31 / ai_applied_24h 54
+
+## 第四批遗留（更新）
+
+- **凭据证据通道**：数据证明增量极低（+2 IP/周）且 cap 饱和时无净封禁；暂不实现。
+  若未来 cap 调整或 SSH 爆破量上升，再按阈值 3/24h 评估（注意 credential_observed
+  是"尝试量"非"有效凭据"）
+- **capture enforce 前置条件**：修本机/方向过滤（含全局 IPv6）→ 确认 202.91.32.0/24
+  归属 → 补 Censys 等扫描器白名单 → 阈值 30-50 → control 模式跑 1-2 周；满足后再评估
+- **config 既有 0644 仅在下一次 save 时收紧**（启动只读不 chmod；现网已手工 600）
+- **历史备份 pre-* 目录本身仍 755**（父目录 700 已阻断穿越；如需彻底在 prune 时补
+  chmod）
+- **指纹 GUI 编辑器**、**提案分页 Web/GUI 已齐**、SSH 凭据证据盲区、慢窗检测候选
+  继续留 backlog
