@@ -2,6 +2,40 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.9.4] - 2026-12-04
+
+> 自审 12-03/12-04 批次：提案操作面（分页）、蜜罐指纹反识别、AI 采样窗口与
+> 指标澄清。数据裁决（独立复核）：AI 间隔保持 900s（固定节拍非饱和）、cap
+> 保持 30（活规则口径非日应用次数）、detect TTL 保持 3d、capture 阈值保持 15。
+
+### 新增
+
+- **提案分页 + 状态筛选**：`GET /api/proposals?status=&limit=&before=`（游标
+  分页，复用 list_proposals_before，无参响应形状不变）；Web 提案页支持服务端
+  状态筛选与「加载更多」，批量驳回防重入；238 条 pending 可完整 triage
+- **蜜罐指纹可配置化**：`FingerprintConfig` 增 docker_version / es_version /
+  es_cluster_name / mcp_server_name / mcp_server_version / smb_server_name /
+  rdp_cert_cn；Docker/ES/MCP/SMB/RDP 五协议按配置输出；RDP NLA 挑战与证书 CN
+  同源（去除 AISAFEGUARD 指纹），docker/MCP 假输出与假 Shell 共用 hostname
+- **指标**：/api/metrics 增 `ai_rules_live_24h`（cap 占用口径，与门控同一查询）
+  与 `ai_applied_24h`（proposal_applied 事件数），注释澄清 cap 语义
+
+### 变更
+
+- **AI 每轮蜜罐事件窗口 20→40**：900s 窗口实测均值 30.7 条/15.6 IP，20 条导致
+  33% 窗口内来源漏采（7d 唯一 IP 覆盖 66.8%）；40 条将漏采降到 10.9%、覆盖
+  86.4%；同时新增 64KB prompt 总量预算（防 max_snippet_chars 调高后超限）
+- **SMB/RDP 默认身份改为 shell.hostname**（默认 debian-11）：升级后 SMB
+  计算机名（原 prod-app-01）与 RDP 证书 CN/SAN（原 aisafeguard-rdp）会变化；
+  如需恢复旧身份，显式配置 `smb_server_name` / `rdp_cert_cn`
+- 指纹字段变更需重启生效（沿用既有 restart_required 契约）
+
+### 升级注意
+
+- /api/proposals 新增查询参数；不带参数的旧调用行为不变（最新 100 条）
+- VPS 配置沿用：detect.ttl_secs=259200、日限 30、snippet 800、telnet shell、
+  archive 显式路径
+
 ## [0.9.3] - 2026-12-03
 
 > 自审未决项处置批次（12-02/12-03 两轮评估）：可观测性补齐 + 误报反馈闭环 +
