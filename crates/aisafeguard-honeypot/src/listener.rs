@@ -28,6 +28,8 @@ pub(crate) struct SessionCtx {
     pub templates: Option<Arc<TemplateRegistry>>,
     /// 反识别参数（H320）：banner/版本固定于启动，会话语义不热变
     pub fp: FingerprintConfig,
+    /// [honeypot.shell].hostname：fingerprint 中空串身份字段（smb/rdp）的回退源
+    pub shell_hostname: String,
     pub collect_creds: bool,
 }
 
@@ -253,6 +255,7 @@ pub fn start(cfg: &HoneypotConfig, bus: EventBus, data_dir: &std::path::Path) ->
         canary,
         templates,
         fp: cfg.fingerprint.clone(),
+        shell_hostname: cfg.shell.hostname.clone(),
         collect_creds,
     });
     // 运行时注册表：配置行 + 模板监听器全部登记（disabled 行 running=false，
@@ -601,36 +604,53 @@ async fn handle_conn(
                 ctx.canary.as_deref(),
                 tpl.as_ref(),
                 &ctx.fp.http_server,
+                &ctx.fp,
+                &ctx.shell_hostname,
             )
             .await
         }
         // F791：MCP 蜜罐（JSON-RPC / Streamable HTTP + 旧 SSE 传输）
-        "mcp" => match mcp::mcp_session(&mut stream, ctx.canary.as_deref()).await {
-            Ok((outcome, g)) => {
-                ghost = g;
-                Ok(outcome)
+        "mcp" => {
+            match mcp::mcp_session(
+                &mut stream,
+                ctx.canary.as_deref(),
+                &ctx.fp,
+                &ctx.shell_hostname,
+            )
+            .await
+            {
+                Ok((outcome, g)) => {
+                    ghost = g;
+                    Ok(outcome)
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        },
+        }
         // F794a：Docker Engine API 蜜罐（假 daemon + 容器创建 TTP 定罪）
-        "docker" => match http::http_json_session(
-            &mut stream,
-            ctx.canary.as_deref(),
-            "Docker",
-            docker::route,
-        )
-        .await
-        {
-            Ok((outcome, g)) => {
-                ghost = g;
-                Ok(outcome)
+        // /info 的 Name 跟随 shell.hostname（闭包捕获，避免为 ES 也扩签名）
+        "docker" => {
+            let hostname = ctx.shell_hostname.as_str();
+            match http::http_json_session(
+                &mut stream,
+                ctx.canary.as_deref(),
+                &ctx.fp,
+                "Docker",
+                |m, p, b, c, fp| docker::route(m, p, b, c, fp, hostname),
+            )
+            .await
+            {
+                Ok((outcome, g)) => {
+                    ghost = g;
+                    Ok(outcome)
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        },
+        }
         // F794a：Elasticsearch 蜜罐（canary 集群形态 + 写入/脚本注入定罪）
         "elasticsearch" => match http::http_json_session(
             &mut stream,
             ctx.canary.as_deref(),
+            &ctx.fp,
             "ES",
             elasticsearch::route,
         )
@@ -644,9 +664,9 @@ async fn handle_conn(
         },
         // F794a+F799：RDP（X.224 协商 + mstshash 自报 + NLA/CredSSP 凭证捕获——
         // TLS accept 要拿走流所有权，传值）
-        "rdp" => rdp::rdp_session(stream).await,
+        "rdp" => rdp::rdp_session(stream, &ctx.fp, &ctx.shell_hostname).await,
         // F794a：SMB2（NTLMSSP 挑战 + user/domain/ws 捕获 + 拒绝）
-        "smb" => smb::smb_session(&mut stream).await,
+        "smb" => smb::smb_session(&mut stream, &ctx.fp, &ctx.shell_hostname).await,
         "telnet" => protocol::telnet_session(&mut stream, &ctx.fp.telnet_greeting).await,
         "mysql" => mysql::mysql_session(&mut stream, &ctx.fp.mysql_version).await,
         "redis" => redis::redis_session(&mut stream).await,

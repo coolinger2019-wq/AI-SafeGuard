@@ -26,6 +26,16 @@ use crate::{SessionOutcome, sanitize};
 /// 单条命令输入的截断上限（负路径：≥4KB 输入不 panic、有界留存）
 const MAX_CMD_CHARS: usize = 4096;
 
+/// shell.hostname 为空串时的身份回退（SMB/RDP 共用）：空 CN/空计算机名会
+/// 破坏协议仿真，回退到 ShellConfig 默认主机名的同一常量。
+pub(crate) fn effective_hostname(hostname: &str) -> &str {
+    if hostname.is_empty() {
+        ShellConfig::DEFAULT_HOSTNAME
+    } else {
+        hostname
+    }
+}
+
 /// 交互会话空闲超时：超时由 russh 断开，防自动化脚本无限挂会话
 const SHELL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 

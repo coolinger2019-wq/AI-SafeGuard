@@ -7,12 +7,12 @@
 
 use std::time::Duration;
 
+use aisafeguard_core::config::FingerprintConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::{MAX_PAYLOAD, SessionOutcome, sanitize};
 
-const COMPUTER: &str = "prod-app-01";
 const DOMAIN: &str = "PROD";
 /// dialect = SMB 2.0.2（无 preauth integrity 上下文，结构最简）
 const DIALECT_202: u16 = 0x0202;
@@ -26,6 +26,17 @@ pub(crate) struct Type3Info {
     pub domain: String,
     pub workstation: String,
     pub ntlmv2: String,
+}
+
+/// 服务器名解析（T3c）：[honeypot.fingerprint].smb_server_name 空 = 回退
+/// [honeypot.shell].hostname（为空再回退 ShellConfig 默认，防空计算机名）。
+/// 整节点身份一致，避免 SMB 与假 Shell 自相矛盾。
+pub(crate) fn server_name<'a>(fp: &'a FingerprintConfig, shell_hostname: &'a str) -> &'a str {
+    if fp.smb_server_name.is_empty() {
+        crate::shell::effective_hostname(shell_hostname)
+    } else {
+        &fp.smb_server_name
+    }
 }
 
 /// SMB1 COM_NEGOTIATE（0x72）方言列表解析（F794 补丁）：仍在对 445 说 SMB1 的
@@ -170,8 +181,9 @@ pub(crate) fn build_negotiate_response(
     challenge: &[u8; 8],
     session_id: u64,
     message_id: u64,
+    computer: &str,
 ) -> Vec<u8> {
-    let blob = build_ntlm_type2(challenge, DOMAIN, COMPUTER);
+    let blob = build_ntlm_type2(challenge, DOMAIN, computer);
     let mut r = smb2_header(0, STATUS_SUCCESS, session_id, message_id);
     r.extend_from_slice(&65u16.to_le_bytes()); // StructureSize
     r.extend_from_slice(&1u16.to_le_bytes()); // SecurityMode: signing enabled
@@ -244,7 +256,12 @@ fn wrap_nbss(smb: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(crate) async fn smb_session(s: &mut TcpStream) -> std::io::Result<SessionOutcome> {
+pub(crate) async fn smb_session(
+    s: &mut TcpStream,
+    fp: &FingerprintConfig,
+    shell_hostname: &str,
+) -> std::io::Result<SessionOutcome> {
+    let server = server_name(fp, shell_hostname);
     let challenge = rand::random::<u64>().to_le_bytes();
     let session_id: u64 = rand::random();
     let mut steps = Vec::new();
@@ -304,7 +321,7 @@ pub(crate) async fn smb_session(s: &mut TcpStream) -> std::io::Result<SessionOut
         ]);
         let (resp, label, deny): (Vec<u8>, String, bool) = match command {
             0 => (
-                build_negotiate_response(&challenge, session_id, message_id),
+                build_negotiate_response(&challenge, session_id, message_id, server),
                 "negotiate".into(),
                 false,
             ),
@@ -325,7 +342,7 @@ pub(crate) async fn smb_session(s: &mut TcpStream) -> std::io::Result<SessionOut
                         (
                             build_session_setup_response(
                                 STATUS_MORE_PROCESSING,
-                                Some(&build_ntlm_type2(&challenge, DOMAIN, COMPUTER)),
+                                Some(&build_ntlm_type2(&challenge, DOMAIN, server)),
                                 session_id,
                                 message_id,
                             ),
@@ -508,7 +525,7 @@ mod tests {
     #[test]
     fn type2_challenge_structure_roundtrip() {
         let challenge = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        let blob = build_ntlm_type2(&challenge, DOMAIN, COMPUTER);
+        let blob = build_ntlm_type2(&challenge, DOMAIN, "prod-app-01");
         assert_eq!(&blob[..8], b"NTLMSSP\0");
         assert_eq!(u32le(&blob, 8), 2);
         assert_eq!(&blob[24..32], &challenge);
@@ -520,7 +537,33 @@ mod tests {
         let ioff = u32le(&blob, 44) as usize;
         let info = &blob[ioff..ioff + ilen];
         let comp_len = u16le(info, 2) as usize;
-        assert_eq!(utf16le(&info[4..4 + comp_len]), COMPUTER);
+        assert_eq!(utf16le(&info[4..4 + comp_len]), "prod-app-01");
+    }
+
+    /// T3c：SMB 服务器名来自 fingerprint.smb_server_name；空串回退 shell.hostname。
+    /// 配置值必须出现在 NTLMSSP 挑战（type2 的 target info 计算机名）里。
+    #[test]
+    fn server_name_follows_config_and_falls_back_to_hostname() {
+        let fp = FingerprintConfig {
+            smb_server_name: "win-fs-01".into(),
+            ..Default::default()
+        };
+        assert_eq!(server_name(&fp, "debian-11"), "win-fs-01");
+        let default_fp = FingerprintConfig::default();
+        assert_eq!(server_name(&default_fp, "debian-11"), "debian-11");
+        // shell.hostname 被配置为空串时回退非空默认（与 ShellConfig 默认一致）
+        assert_eq!(
+            server_name(&default_fp, ""),
+            aisafeguard_core::config::ShellConfig::DEFAULT_HOSTNAME
+        );
+
+        let challenge = [0u8; 8];
+        let blob = build_ntlm_type2(&challenge, DOMAIN, server_name(&fp, "debian-11"));
+        let ilen = u16le(&blob, 40) as usize;
+        let ioff = u32le(&blob, 44) as usize;
+        let info = &blob[ioff..ioff + ilen];
+        let comp_len = u16le(info, 2) as usize;
+        assert_eq!(utf16le(&info[4..4 + comp_len]), "win-fs-01");
     }
 
     #[test]
@@ -566,7 +609,7 @@ mod tests {
     #[test]
     fn negotiate_response_shape() {
         let challenge = [0u8; 8];
-        let r = build_negotiate_response(&challenge, 0x42, 0);
+        let r = build_negotiate_response(&challenge, 0x42, 0, "prod-app-01");
         assert_eq!(&r[..4], [0xfe, b'S', b'M', b'B']);
         assert_eq!(u16le(&r, 4), 64);
         assert_eq!(u16le(&r, 12), 0); // NEGOTIATE
@@ -574,10 +617,32 @@ mod tests {
         assert_eq!(u64le_from(&r, 40), 0x42, "session id 回显");
         assert_eq!(u16le(&r, 64), 65); // StructureSize（响应结构从 64 起）
         assert_eq!(u16le(&r, 68), DIALECT_202);
+        // 安全缓冲区：Offset 固定 128（64 头 + 64 固定结构），Length = type2 blob 长度
+        let blob = build_ntlm_type2(&challenge, DOMAIN, "prod-app-01");
+        assert_eq!(u16le(&r, 120), 128, "SecurityBufferOffset");
+        assert_eq!(
+            u16le(&r, 122) as usize,
+            blob.len(),
+            "SecurityBufferLength 必须等于 type2 blob 长度"
+        );
+        assert_eq!(&r[128..], blob.as_slice());
         // NBSS 包装长度
         let w = wrap_nbss(&r);
         assert_eq!(&w[..2], &[0x00, 0x00]);
         assert_eq!(u16::from_be_bytes([w[2], w[3]]) as usize, r.len());
+
+        // 自定义（更长）服务器名：SecurityBufferLength 与 NBSS 帧长同步增长
+        let long_name = "fs-corp-long-name-01";
+        let long = build_negotiate_response(&challenge, 0x42, 0, long_name);
+        let long_blob = build_ntlm_type2(&challenge, DOMAIN, long_name);
+        assert_eq!(u16le(&long, 122) as usize, long_blob.len());
+        assert!(long.len() > r.len(), "更长的服务器名应加长响应");
+        let w_long = wrap_nbss(&long);
+        assert_eq!(
+            u16::from_be_bytes([w_long[2], w_long[3]]) as usize,
+            long.len(),
+            "NBSS 帧长跟随服务器名变化"
+        );
     }
 
     fn u64le_from(b: &[u8], at: usize) -> u64 {

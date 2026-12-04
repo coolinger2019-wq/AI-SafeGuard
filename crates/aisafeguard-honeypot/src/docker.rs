@@ -4,13 +4,14 @@
 //! 的请求体本身就是 TTP（镜像名、挂载、命令），ghost 定罪零误报——合法客户端
 //! 不会在别人的 daemon 上建容器。
 
+use aisafeguard_core::config::FingerprintConfig;
+use serde_json::{Value, json};
+
 use crate::canary::CanaryState;
 use crate::http::JsonRoute;
 use crate::{GhostVerdict, sanitize};
-use serde_json::{Value, json};
 
 const API_VERSION: &str = "1.43";
-const DOCKER_VERSION: &str = "24.0.7";
 
 fn not_found() -> JsonRoute {
     JsonRoute {
@@ -48,11 +49,15 @@ fn synthetic_id(canary: Option<&CanaryState>, res: &str) -> String {
 }
 
 /// 路由主表：方法 + 路径 → 合成响应。攻写操作（create/exec）ghost 定罪。
+/// 版本串来自 [honeypot.fingerprint].docker_version（默认与内置值一致），
+/// /info 的 Name = [honeypot.shell].hostname（节点身份一致）。
 pub(crate) fn route(
     method: &str,
     path: &str,
     body: &[u8],
     canary: Option<&CanaryState>,
+    fp: &FingerprintConfig,
+    hostname: &str,
 ) -> JsonRoute {
     let path = path.split('?').next().unwrap_or("");
     let ok_json = |label: &str, v: Value| JsonRoute {
@@ -73,7 +78,7 @@ pub(crate) fn route(
         ("GET", "/version") => ok_json(
             "version",
             json!({
-                "Version": DOCKER_VERSION,
+                "Version": fp.docker_version,
                 "ApiVersion": API_VERSION,
                 "MinAPIVersion": "1.12",
                 "GitCommit": "synthetic-decoy",
@@ -93,8 +98,8 @@ pub(crate) fn route(
                 "ContainersPaused": 0,
                 "ContainersStopped": 1,
                 "Images": 5,
-                "Name": "prod-app-01",
-                "ServerVersion": DOCKER_VERSION,
+                "Name": hostname,
+                "ServerVersion": fp.docker_version,
                 "OperatingSystem": "Ubuntu 22.04 LTS",
                 "Architecture": "x86_64",
                 "NCPU": 2,
@@ -196,21 +201,52 @@ pub(crate) fn route(
 mod tests {
     use super::*;
 
+    const HOST: &str = "debian-11";
+
+    fn default_fp() -> FingerprintConfig {
+        FingerprintConfig::default()
+    }
+
     #[test]
     fn version_and_ping_look_like_docker() {
-        let r = route("GET", "/_ping", b"", None);
+        let r = route("GET", "/_ping", b"", None, &default_fp(), HOST);
         assert_eq!(String::from_utf8_lossy(&r.body), "OK");
-        let r = route("GET", "/version", b"", None);
+        let r = route("GET", "/version", b"", None, &default_fp(), HOST);
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["ApiVersion"], API_VERSION);
         assert_eq!(v["Os"], "linux");
+        assert_eq!(v["Version"], "24.0.7", "默认版本 = 原硬编码值");
+    }
+
+    /// T3c：配置的 docker_version 必须出现在 /version 与 /info 响应里；
+    /// /info 的 Name 跟随 shell.hostname（节点身份一致）。
+    #[test]
+    fn configured_docker_version_appears_in_responses() {
+        let fp = FingerprintConfig {
+            docker_version: "27.3.1".into(),
+            ..Default::default()
+        };
+        let r = route("GET", "/version", b"", None, &fp, HOST);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["Version"], "27.3.1");
+        let r = route("GET", "/info", b"", None, &fp, "fs-corp-02");
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["ServerVersion"], "27.3.1");
+        assert_eq!(v["Name"], "fs-corp-02");
     }
 
     #[test]
     fn container_create_is_ghost_convicted() {
         let cfg =
             json!({"Image": "alpine:latest", "Cmd": ["sh", "-c", "xmrig -o pool"]}).to_string();
-        let r = route("POST", "/containers/create", cfg.as_bytes(), None);
+        let r = route(
+            "POST",
+            "/containers/create",
+            cfg.as_bytes(),
+            None,
+            &default_fp(),
+            HOST,
+        );
         assert_eq!(r.status, "HTTP/1.1 201 Created\r\n");
         let ghost = r.ghost.expect("容器创建应定罪");
         assert_eq!(ghost.threat, "critical");
@@ -228,12 +264,21 @@ mod tests {
             "/containers/abc/exec",
             br#"{"Cmd":["whoami"]}"#,
             None,
+            &default_fp(),
+            HOST,
         );
         assert!(r.ghost.is_some(), "exec 应定罪");
-        let r = route("POST", "/containers/abc/start", b"", None);
+        let r = route(
+            "POST",
+            "/containers/abc/start",
+            b"",
+            None,
+            &default_fp(),
+            HOST,
+        );
         assert!(r.ghost.is_none());
         assert_eq!(r.status, "HTTP/1.1 204 No Content\r\n");
-        let r = route("GET", "/nonexistent", b"", None);
+        let r = route("GET", "/nonexistent", b"", None, &default_fp(), HOST);
         assert_eq!(r.status, "HTTP/1.1 404 Not Found\r\n");
     }
 }

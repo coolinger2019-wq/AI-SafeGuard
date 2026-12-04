@@ -3,15 +3,16 @@
 //! 报告里可归因）；数据写入/脚本注入是确定性攻击证据，ghost 定罪零误报
 //! （CVE-2014-3120 / CVE-2015-1427 类脚本利用在 _search body 里可见）。
 
+use aisafeguard_core::config::FingerprintConfig;
+use serde_json::{Value, json};
+
 use crate::canary::CanaryState;
 use crate::http::JsonRoute;
 use crate::{GhostVerdict, sanitize};
-use serde_json::{Value, json};
 
-const ES_VERSION: &str = "8.11.3";
-
-/// 集群名/UUID：canary 可用时内嵌水印段（外泄即归因）
-fn cluster_name(canary: Option<&CanaryState>) -> String {
+/// 集群名：配置基准名（[honeypot.fingerprint].es_cluster_name）+ canary 可用时
+/// 追加水印段（外泄即归因）。
+fn cluster_name(canary: Option<&CanaryState>, base: &str) -> String {
     match canary.and_then(|c| c.token("es/cluster")) {
         Some(t) => {
             let seg: String = t
@@ -19,9 +20,9 @@ fn cluster_name(canary: Option<&CanaryState>) -> String {
                 .filter(|c| c.is_ascii_alphanumeric())
                 .take(8)
                 .collect();
-            format!("prod-es-cluster-{seg}")
+            format!("{base}-{seg}")
         }
-        None => "prod-es-cluster".into(),
+        None => base.to_string(),
     }
 }
 
@@ -103,14 +104,16 @@ fn fake_search(index: &str) -> Value {
 }
 
 /// 路由主表：方法 + 路径 → 合成响应。写入/脚本注入 ghost 定罪。
+/// 版本/集群名来自 [honeypot.fingerprint]（默认与内置值一致）。
 pub(crate) fn route(
     method: &str,
     path: &str,
     body: &[u8],
     canary: Option<&CanaryState>,
+    fp: &FingerprintConfig,
 ) -> JsonRoute {
     let path = path.split('?').next().unwrap_or("");
-    let cluster = cluster_name(canary);
+    let cluster = cluster_name(canary, &fp.es_cluster_name);
     let segs: Vec<&str> = path
         .trim_start_matches('/')
         .split('/')
@@ -120,11 +123,13 @@ pub(crate) fn route(
         ("GET", "/") => ok(
             "root",
             json!({
+                // 节点名固定 node-1：ES 的 node.name 是集群内逻辑名，不是主机名
+                // （节点身份不随 shell.hostname 变；集群名已可配）
                 "name": "node-1",
                 "cluster_name": cluster,
                 "cluster_uuid": cluster_uuid(canary),
                 "version": {
-                    "number": ES_VERSION,
+                    "number": fp.es_version,
                     "build_flavor": "default",
                     "build_type": "tar",
                     "build_hash": "synthetic",
@@ -161,7 +166,12 @@ pub(crate) fn route(
         ("GET", "/_cat/health") => JsonRoute {
             status: "HTTP/1.1 200 OK\r\n",
             ctype: "text/plain; charset=UTF-8",
-            body: b"1696000000 07:00:00 prod-es-cluster green 3 2 5 10 0 0 0".to_vec(),
+            // 保持 HEAD 行为：_cat 文本只用配置的基础集群名，不追加 canary 后缀
+            body: format!(
+                "1696000000 07:00:00 {} green 3 2 5 10 0 0 0",
+                fp.es_cluster_name
+            )
+            .into_bytes(),
             label: "_cat/health".into(),
             ghost: None,
         },
@@ -238,21 +248,84 @@ pub(crate) fn route(
 mod tests {
     use super::*;
 
+    fn default_fp() -> FingerprintConfig {
+        FingerprintConfig::default()
+    }
+
     #[test]
     fn root_and_health_look_like_es() {
-        let r = route("GET", "/", b"", None);
+        let r = route("GET", "/", b"", None, &default_fp());
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["tagline"], "You Know, for Search");
-        assert_eq!(v["version"]["number"], ES_VERSION);
-        let r = route("GET", "/_cluster/health", b"", None);
+        assert_eq!(v["version"]["number"], "8.11.3", "默认版本 = 原硬编码值");
+        assert_eq!(v["cluster_name"], "prod-es-cluster");
+        let r = route("GET", "/_cluster/health", b"", None, &default_fp());
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["status"], "green");
+        assert_eq!(v["cluster_name"], "prod-es-cluster");
+    }
+
+    /// T3c：配置的版本/集群名必须出现在根响应、集群健康与 _cat/health 文本里
+    #[test]
+    fn configured_version_and_cluster_appear_in_responses() {
+        let fp = FingerprintConfig {
+            es_version: "8.15.0".into(),
+            es_cluster_name: "edge-prod-es".into(),
+            ..Default::default()
+        };
+        let r = route("GET", "/", b"", None, &fp);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["version"]["number"], "8.15.0");
+        assert_eq!(v["cluster_name"], "edge-prod-es");
+        let r = route("GET", "/_cluster/health", b"", None, &fp);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["cluster_name"], "edge-prod-es");
+        let r = route("GET", "/_cat/health", b"", None, &fp);
+        assert!(
+            String::from_utf8_lossy(&r.body).contains("edge-prod-es"),
+            "实际: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+    }
+
+    /// P3-2：_cat/health 保持 HEAD 行为——只输出配置的基础集群名，不追加
+    /// canary 后缀；根响应/_cluster/health 仍保持 canary 水印逻辑。
+    #[test]
+    fn cat_health_uses_base_cluster_name_even_with_canary() {
+        let tmp = std::env::temp_dir().join(format!("asg-es-cat-canary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let canary = CanaryState::resolve("test-key", &tmp).expect("canary 状态");
+        let fp = FingerprintConfig {
+            es_cluster_name: "edge-prod-es".into(),
+            ..Default::default()
+        };
+        let r = route("GET", "/_cat/health", b"", Some(&canary), &fp);
+        let body = String::from_utf8_lossy(&r.body).to_string();
+        assert!(
+            body.contains("edge-prod-es green"),
+            "_cat/health 应只含基础名: {body}"
+        );
+        // 根响应仍带水印后缀（非 HEAD 行为变化）
+        let r = route("GET", "/", b"", Some(&canary), &fp);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        let name = v["cluster_name"].as_str().unwrap();
+        assert!(
+            name.starts_with("edge-prod-es-") && name != "edge-prod-es",
+            "根响应集群名应带 canary 后缀: {name}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn script_injection_is_ghost_convicted() {
         let body = br#"{"query":{"match_all":{}},"script_fields":{"x":{"script":"java.lang.Runtime.getRuntime()"}}}"#;
-        let r = route("POST", "/logs-2026.10.03/_search", body, None);
+        let r = route(
+            "POST",
+            "/logs-2026.10.03/_search",
+            body,
+            None,
+            &default_fp(),
+        );
         let ghost = r.ghost.expect("脚本注入应定罪");
         assert_eq!(ghost.threat, "critical");
         assert!(
@@ -269,6 +342,7 @@ mod tests {
             "/creds/_doc",
             br#"{"user":"admin","pass":"x"}"#,
             None,
+            &default_fp(),
         );
         assert!(r.ghost.is_some(), "写入应定罪");
         assert_eq!(r.status, "HTTP/1.1 201 Created\r\n");
@@ -277,6 +351,7 @@ mod tests {
             "/logs-2026.10.03/_search",
             br#"{"query":{"match_all":{}}}"#,
             None,
+            &default_fp(),
         );
         assert!(r.ghost.is_none(), "普通查询不定罪");
         let v: Value = serde_json::from_slice(&r.body).unwrap();

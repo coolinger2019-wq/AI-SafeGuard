@@ -114,7 +114,8 @@ pub struct HoneypotConfig {
     pub canary: CanaryConfig,
     /// 蜜罐模板（0.5.11 H300）：默认关，显式开启
     pub templates: TemplatesConfig,
-    /// 反识别 banner/指纹参数（0.5.11 H320）：默认与内置值逐字节一致
+    /// 反识别 banner/指纹参数（0.5.11 H320）：除 smb/rdp 的空串回退外，
+    /// 默认与内置值逐字一致（详见 FingerprintConfig 头注释）
     pub fingerprint: FingerprintConfig,
 }
 
@@ -130,9 +131,12 @@ pub struct TemplatesConfig {
     pub dir: String,
 }
 
-/// 反识别 banner/指纹参数（0.5.11 H320）：banner 全协议可配，默认取值与
-/// 0.5.9 内置值逐字节一致（升级零行为变化）。不承诺对抗主动交互式指纹
-/// 探测——协议行为差异不可能归零，文档明示残余风险（deployment.md）。
+/// 反识别 banner/指纹参数（0.5.11 H320）：banner 与版本启动时固定。默认值中
+/// ssh/telnet/mysql/http/docker/es/mcp 与内置值逐字一致（升级零行为变化）；
+/// smb_server_name / rdp_cert_cn 默认空串 = 回退 [honeypot.shell].hostname，
+/// 因此默认身份由旧硬编码（prod-app-01 / aisafeguard-rdp）改为该主机名。
+/// 不承诺对抗主动交互式指纹探测——协议行为差异不可能归零，文档明示残余
+/// 风险（deployment.md）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FingerprintConfig {
@@ -144,6 +148,23 @@ pub struct FingerprintConfig {
     pub mysql_version: String,
     /// HTTP Server 响应头
     pub http_server: String,
+    /// Docker Engine 版本（/version 的 Version 与 /info 的 ServerVersion）
+    pub docker_version: String,
+    /// Elasticsearch 版本（根响应 version.number）
+    pub es_version: String,
+    /// Elasticsearch 集群名（根响应/_cluster/health/_cat/health；canary 开启时
+    /// 自动追加 -<水印段> 后缀）
+    pub es_cluster_name: String,
+    /// MCP 假服务名（initialize serverInfo.name）
+    pub mcp_server_name: String,
+    /// MCP 假服务版本（initialize serverInfo.version）
+    pub mcp_server_version: String,
+    /// SMB 服务器名（NTLMSSP 挑战里的计算机名）；空 = [honeypot.shell].hostname
+    /// （让整节点身份一致；协议模块内解析）
+    pub smb_server_name: String,
+    /// RDP TLS 自签证书 CN（同时作为 SAN；SAN 只接受 IA5/ASCII，
+    /// 非 ASCII 时仅设 CN）；空 = [honeypot.shell].hostname
+    pub rdp_cert_cn: String,
 }
 
 impl Default for FingerprintConfig {
@@ -153,6 +174,14 @@ impl Default for FingerprintConfig {
             telnet_greeting: "Welcome to Ubuntu 22.04 LTS\r\nlogin: ".into(),
             mysql_version: "8.0.36".into(),
             http_server: "nginx".into(),
+            docker_version: "24.0.7".into(),
+            es_version: "8.11.3".into(),
+            es_cluster_name: "prod-es-cluster".into(),
+            mcp_server_name: "ops-internal-tools".into(),
+            mcp_server_version: "1.4.2".into(),
+            // 空 = 回退假 Shell 主机名（协议模块内解析）；显式配置才使用该值
+            smb_server_name: String::new(),
+            rdp_cert_cn: String::new(),
         }
     }
 }
@@ -218,12 +247,18 @@ pub struct ShellConfig {
     pub telnet_enabled: bool,
 }
 
+impl ShellConfig {
+    /// 默认假主机名：也是 SMB/RDP 身份字段空串且 shell.hostname 为空时的
+    /// 最后回退常量（单一来源，避免空 CN/空计算机名）。
+    pub const DEFAULT_HOSTNAME: &'static str = "debian-11";
+}
+
 impl Default for ShellConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             username: "deploy".into(),
-            hostname: "debian-11".into(),
+            hostname: Self::DEFAULT_HOSTNAME.into(),
             max_commands: 50,
             host_key_path: String::new(),
             telnet_enabled: false,
@@ -1024,6 +1059,13 @@ mod tests {
         let mut shell = base.clone();
         shell.honeypot.shell.enabled = true;
         assert_eq!(AppConfig::restart_required(&base, &shell), ["蜜罐监听"]);
+        // 指纹字段变化（T3c）：身份固定于启动 → 同样需重启
+        let mut fp = base.clone();
+        fp.honeypot.fingerprint.docker_version = "27.3.1".into();
+        assert_eq!(AppConfig::restart_required(&base, &fp), ["蜜罐监听"]);
+        let mut fp = base.clone();
+        fp.honeypot.fingerprint.rdp_cert_cn = "win-rdp-01".into();
+        assert_eq!(AppConfig::restart_required(&base, &fp), ["蜜罐监听"]);
 
         // API 端口
         let mut api = base.clone();
@@ -1127,10 +1169,23 @@ mod tests {
         // 模板默认关（0.5.11 H300 红线）：会新增监听器
         assert!(!cfg.honeypot.templates.enabled);
         assert!(cfg.honeypot.templates.dir.is_empty());
-        // 反识别参数默认与内置值逐字节一致（0.5.11 H320：升级零行为变化）
+        // 反识别参数默认：docker/es/mcp 与内置值逐字一致（升级零行为变化）；
+        // smb/rdp 默认空串回退 shell.hostname（默认身份与旧固定串不同）
         assert_eq!(cfg.honeypot.fingerprint.ssh_banner, "SSH-2.0-OpenSSH_9.6");
         assert_eq!(cfg.honeypot.fingerprint.mysql_version, "8.0.36");
         assert_eq!(cfg.honeypot.fingerprint.http_server, "nginx");
+        // 12-03 扩展：新协议指纹默认 = 原硬编码值（docker/es/mcp 行为不变）；
+        // smb/rdp 默认空串 = 回退 shell.hostname（协议模块内解析）
+        assert_eq!(cfg.honeypot.fingerprint.docker_version, "24.0.7");
+        assert_eq!(cfg.honeypot.fingerprint.es_version, "8.11.3");
+        assert_eq!(cfg.honeypot.fingerprint.es_cluster_name, "prod-es-cluster");
+        assert_eq!(
+            cfg.honeypot.fingerprint.mcp_server_name,
+            "ops-internal-tools"
+        );
+        assert_eq!(cfg.honeypot.fingerprint.mcp_server_version, "1.4.2");
+        assert!(cfg.honeypot.fingerprint.smb_server_name.is_empty());
+        assert!(cfg.honeypot.fingerprint.rdp_cert_cn.is_empty());
         // AI 默认人工确认；豁免清单默认空、日限额默认 20（F791 护栏默认安全）
         assert!(!cfg.ai.enabled);
         assert!(!cfg.ai.auto_apply);
@@ -1138,6 +1193,56 @@ mod tests {
         assert_eq!(cfg.ai.auto_apply_max_per_day, 20);
         assert_eq!(cfg.ai.auto_apply_min_honey_payload, 3);
         assert_eq!(cfg.ai.output_language, "zh");
+    }
+
+    /// 12-03 T3c：协议指纹扩展字段的 TOML 解析与缺省回填。
+    /// 旧配置（只写 4 个既有字段）必须照常解析——serde(default) 保证。
+    #[test]
+    fn fingerprint_extended_fields_parse_and_default() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+[honeypot.fingerprint]
+docker_version = "27.3.1"
+es_version = "8.15.0"
+es_cluster_name = "edge-prod-es"
+mcp_server_name = "corp-ops-tools"
+mcp_server_version = "2.0.0"
+smb_server_name = "win-fs-01"
+rdp_cert_cn = "win-fs-01.corp.internal"
+"#,
+        )
+        .expect("扩展指纹字段必须可解析");
+        let fp = &cfg.honeypot.fingerprint;
+        assert_eq!(fp.docker_version, "27.3.1");
+        assert_eq!(fp.es_version, "8.15.0");
+        assert_eq!(fp.es_cluster_name, "edge-prod-es");
+        assert_eq!(fp.mcp_server_name, "corp-ops-tools");
+        assert_eq!(fp.mcp_server_version, "2.0.0");
+        assert_eq!(fp.smb_server_name, "win-fs-01");
+        assert_eq!(fp.rdp_cert_cn, "win-fs-01.corp.internal");
+        // 未写的旧字段取默认
+        assert_eq!(fp.ssh_banner, "SSH-2.0-OpenSSH_9.6");
+        assert_eq!(fp.mysql_version, "8.0.36");
+
+        // 旧配置（仅 4 字段）继续解析，新字段回默认
+        let legacy: AppConfig = toml::from_str(
+            r#"
+[honeypot.fingerprint]
+ssh_banner = "SSH-2.0-OpenSSH_8.9"
+http_server = "Apache"
+"#,
+        )
+        .expect("旧配置必须可解析");
+        let fp = &legacy.honeypot.fingerprint;
+        assert_eq!(fp.ssh_banner, "SSH-2.0-OpenSSH_8.9");
+        assert_eq!(fp.http_server, "Apache");
+        assert_eq!(fp.docker_version, "24.0.7");
+        assert_eq!(fp.es_version, "8.11.3");
+        assert_eq!(fp.es_cluster_name, "prod-es-cluster");
+        assert_eq!(fp.mcp_server_name, "ops-internal-tools");
+        assert_eq!(fp.mcp_server_version, "1.4.2");
+        assert!(fp.smb_server_name.is_empty());
+        assert!(fp.rdp_cert_cn.is_empty());
     }
 
     /// F710 多源模型：新格式解析、旧单源字段拒绝（无兼容层）、源校验。

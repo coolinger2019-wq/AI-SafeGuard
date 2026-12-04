@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use aisafeguard_core::config::FingerprintConfig;
 use aisafeguard_l7 as l7;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -262,13 +263,15 @@ fn generic_page() -> String {
         .into()
 }
 
-/// HTTP 会话。canary（H210）/模板（H300）/Server 头（H320）均为可选上下文，
-/// 未提供时行为与 0.5.8 内置默认逐字节一致。
+/// HTTP 会话。canary（H210）/模板（H300）/Server 头（H320）/协议身份（T3c）
+/// 均为上下文参数，未提供时行为与 0.5.8 内置默认逐字节一致。
 pub(crate) async fn http_session(
     s: &mut TcpStream,
     canary: Option<&crate::canary::CanaryState>,
     tpl: Option<&crate::templates::HttpTemplate>,
     server: &str,
+    fp: &FingerprintConfig,
+    hostname: &str,
 ) -> std::io::Result<SessionOutcome> {
     let mut buf = read_http_request(s).await?;
     let head_text = String::from_utf8_lossy(&buf).to_string();
@@ -293,7 +296,14 @@ pub(crate) async fn http_session(
     // MCP 诱饵路径（/mcp、/sse 等）优先于一切页面路由——协议级探测直接进 MCP 蜜罐
     let mcp_resp = if hint.is_some() && crate::mcp::is_mcp_path(&path) {
         let body_bytes = body_start.map(|st| buf[st..].to_vec()).unwrap_or_default();
-        Some(crate::mcp::http_route(&method, &path, &body_bytes, canary))
+        Some(crate::mcp::http_route(
+            &method,
+            &path,
+            &body_bytes,
+            canary,
+            fp,
+            hostname,
+        ))
     } else {
         None
     };
@@ -492,8 +502,15 @@ pub(crate) struct JsonRoute {
 pub(crate) async fn http_json_session(
     s: &mut TcpStream,
     canary: Option<&crate::canary::CanaryState>,
+    fp: &FingerprintConfig,
     proto_label: &str,
-    route: impl Fn(&str, &str, &[u8], Option<&crate::canary::CanaryState>) -> JsonRoute,
+    route: impl Fn(
+        &str,
+        &str,
+        &[u8],
+        Option<&crate::canary::CanaryState>,
+        &FingerprintConfig,
+    ) -> JsonRoute,
 ) -> std::io::Result<(SessionOutcome, Option<crate::GhostVerdict>)> {
     let mut steps = Vec::new();
     let mut payloads: Vec<String> = Vec::new();
@@ -522,7 +539,7 @@ pub(crate) async fn http_json_session(
             payloads.push(crate::sanitize(&buf, MAX_PAYLOAD));
             break;
         }
-        let resp = route(&method, &path, &body, canary);
+        let resp = route(&method, &path, &body, canary, fp);
         if ghost_out.is_none() {
             ghost_out = resp.ghost.clone();
         }

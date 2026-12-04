@@ -226,11 +226,18 @@ enabled = false
 dir = ""
 
 [honeypot.fingerprint]
-# Anti-fingerprinting banner parameters (0.5.11 H320): defaults are byte-identical
-# to the built-ins (zero behavior change on upgrade). Set versions that match the
-# real services in your environment to lower the chance of being fingerprinted.
-# 反识别 banner/指纹参数（0.5.11 H320）：默认与内置值逐字节一致（升级零行为
-# 变化）。改成贴近你环境真实服务的版本，降低被指纹库标记的概率。
+# Anti-fingerprinting banner/version parameters (0.5.11 H320 + T3c). ssh/telnet/
+# mysql/http/docker/elasticsearch/MCP defaults are byte-identical to the
+# built-ins (zero behavior change on upgrade). smb_server_name / rdp_cert_cn
+# default to empty = fall back to [honeypot.shell].hostname, so the default
+# SMB/RDP identity follows that hostname instead of the old fixed strings.
+# Set versions that match the real services in your environment to lower the
+# chance of being fingerprinted.
+# 反识别 banner/版本参数（0.5.11 H320 + T3c）：ssh/telnet/mysql/http/docker/
+# elasticsearch/MCP 默认与内置值逐字一致（升级零行为变化）；smb_server_name /
+# rdp_cert_cn 默认空串 = 回退 [honeypot.shell].hostname，因此 SMB/RDP 默认身份
+# 跟随该主机名（不再是旧固定串）。改成贴近你环境真实服务的版本，降低被指纹库
+# 标记的概率。
 # SSH protocol version string (CRLF appended automatically when sent).
 # SSH 协议版本串（发送时自动补 CRLF）。
 ssh_banner = "SSH-2.0-OpenSSH_9.6"
@@ -243,6 +250,31 @@ mysql_version = "8.0.36"
 # HTTP Server response header.
 # HTTP Server 响应头。
 http_server = "nginx"
+# Docker Engine version (GET /version Version, GET /info ServerVersion).
+# Docker Engine 版本号（/version 的 Version 与 /info 的 ServerVersion）。
+docker_version = "24.0.7"
+# Elasticsearch version (root response version.number).
+# Elasticsearch 版本号（根响应 version.number）。
+es_version = "8.11.3"
+# Elasticsearch cluster name (root / _cluster/health / _cat/health). A canary
+# watermark suffix is appended automatically when canary is enabled.
+# Elasticsearch 集群名（根响应/_cluster/health/_cat/health；canary 开启时自动
+# 追加水印后缀）。
+es_cluster_name = "prod-es-cluster"
+# MCP fake server name / version (initialize result.serverInfo).
+# MCP 假服务名/版本（initialize 响应的 serverInfo）。
+mcp_server_name = "ops-internal-tools"
+mcp_server_version = "1.4.2"
+# SMB server name (computer name in the NTLMSSP challenge). Empty = fall back to
+# [honeypot.shell].hostname.
+# SMB 服务器名（NTLMSSP 挑战里的计算机名）。空 = 回退 [honeypot.shell].hostname。
+smb_server_name = ""
+# RDP TLS self-signed certificate CN (also used as SAN; the SAN DNS name only
+# accepts IA5/ASCII, non-ASCII identities fall back to CN-only). Empty = fall
+# back to [honeypot.shell].hostname.
+# RDP TLS 自签证书 CN（同时作为 SAN；SAN 的 DNS 名只接受 IA5/ASCII，非 ASCII
+# 身份退化为仅设 CN）。空 = 回退 [honeypot.shell].hostname。
+rdp_cert_cn = ""
 
 [ai]
 # AI slow-path analysis (off by default): honeypot evidence goes to an LLM which

@@ -8,7 +8,11 @@
 
 ## 一、Banner / 指纹参数（[honeypot.fingerprint]）
 
-蜜罐对外的第一眼由四个参数决定，默认值与内置值逐字节一致：
+蜜罐对外的第一眼由这些参数决定。默认值分两类：ssh/telnet/mysql/http/docker/
+es/mcp 与内置值逐字一致（升级零行为变化）；`smb_server_name` / `rdp_cert_cn`
+默认空串 = 回退 `[honeypot.shell].hostname`（默认 `debian-11`），因此 SMB 挑战
+计算机名与 RDP 证书 CN 的默认身份跟随该主机名，而非旧固定串（`prod-app-01` /
+`aisafeguard-rdp`）——需要旧行为请显式填写。
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
@@ -16,6 +20,16 @@
 | `telnet_greeting` | `Welcome to Ubuntu 22.04 LTS\r\nlogin: ` | Telnet 问候语（按字面原样发送） |
 | `mysql_version` | `8.0.36` | MySQL greeting 版本号 |
 | `http_server` | `nginx` | HTTP `Server` 响应头 |
+| `docker_version` | `24.0.7` | Docker `/version` 的 `Version` 与 `/info` 的 `ServerVersion` |
+| `es_version` | `8.11.3` | Elasticsearch 根响应 `version.number` |
+| `es_cluster_name` | `prod-es-cluster` | ES 集群名；canary 开启时根响应/`_cluster/health` 追加水印后缀（`_cat/health` 只输出基础名） |
+| `mcp_server_name` | `ops-internal-tools` | MCP `initialize` 的 `serverInfo.name` |
+| `mcp_server_version` | `1.4.2` | MCP `initialize` 的 `serverInfo.version` |
+| `smb_server_name` | 空（回退 `shell.hostname`） | SMB NTLMSSP 挑战里的计算机名 |
+| `rdp_cert_cn` | 空（回退 `shell.hostname`） | RDP 自签证书 CN（同时作为 SAN；SAN 只接受 IA5/ASCII，非 ASCII 时仅设 CN） |
+
+`shell.hostname` 本身为空时回退非空默认 `debian-11`（与 `ShellConfig` 默认
+同源），避免空 CN/空计算机名。
 
 **选择建议**：
 

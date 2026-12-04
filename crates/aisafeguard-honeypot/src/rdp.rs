@@ -6,9 +6,11 @@
 //! 回 SEC_E_LOGON_DENIED 收场。NTLMv2 响应是不可逆 scramble——口令 None，与
 //! SMB/MySQL 同红线（明文永不落盘）。NTLM 核心复用 smb.rs（协议同源）。
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use aisafeguard_core::config::FingerprintConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -197,34 +199,64 @@ fn ntlm_msg_type(blob: &[u8]) -> Option<u32> {
     }
 }
 
-/// TLS 接受器：自签证书进程内一次（蜜罐身份不落盘；mstsc 会弹证书警告——
-/// 无关紧要，这扇门本来就不给正常人开）。初始化失败 = NLA 捕获不可用，
-/// 退回 v1 记录行为，绝不影响监听器存活。
-fn tls_acceptor() -> Option<TlsAcceptor> {
-    static ACCEPTOR: OnceLock<Option<TlsAcceptor>> = OnceLock::new();
-    ACCEPTOR
-        .get_or_init(|| {
-            let key = rcgen::KeyPair::generate().ok()?;
-            let mut params = rcgen::CertificateParams::new(vec!["aisafeguard-rdp".into()]).ok()?;
-            params
-                .distinguished_name
-                .push(rcgen::DnType::CommonName, "aisafeguard-rdp");
-            params.not_before = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
-            params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365);
-            let cert = params.self_signed(&key).ok()?;
-            let cfg = rustls::ServerConfig::builder_with_provider(
-                rustls::crypto::ring::default_provider().into(),
-            )
-            .with_safe_default_protocol_versions()
-            .ok()?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-            )
-            .ok()?;
-            Some(TlsAcceptor::from(std::sync::Arc::new(cfg)))
-        })
+/// 证书 CN 解析（T3c）：[honeypot.fingerprint].rdp_cert_cn 空 = 回退
+/// [honeypot.shell].hostname（为空再回退 ShellConfig 默认；原固定 CN
+/// "aisafeguard-rdp" 本身就是可指纹化的产品标识）。
+fn cert_cn<'a>(fp: &'a FingerprintConfig, shell_hostname: &'a str) -> &'a str {
+    if fp.rdp_cert_cn.is_empty() {
+        crate::shell::effective_hostname(shell_hostname)
+    } else {
+        &fp.rdp_cert_cn
+    }
+}
+
+/// NetBIOS 计算机名（NTLMSSP type2 的 MsvAvNbComputerName）：取身份串第一段
+/// （NB 短名不允许点分域名；证书 CN 可以是 FQDN）。与证书 CN 同源。
+fn netbios_name(identity: &str) -> &str {
+    identity.split('.').next().unwrap_or(identity)
+}
+
+/// 自签证书参数：CN 与 SAN 同值；SAN 的 DNS 名只接受 IA5/ASCII，非 ASCII
+/// 身份退化为仅设 CN（不影响 NLA 捕获）。
+fn cert_params(cn: &str) -> rcgen::CertificateParams {
+    let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap_or_default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    params.not_before = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365);
+    params
+}
+
+fn build_acceptor(cn: &str) -> Option<TlsAcceptor> {
+    let key = rcgen::KeyPair::generate().ok()?;
+    let cert = cert_params(cn).self_signed(&key).ok()?;
+    let cfg = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .ok()?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+    .ok()?;
+    Some(TlsAcceptor::from(std::sync::Arc::new(cfg)))
+}
+
+/// TLS 接受器：按证书 CN 进程内缓存（蜜罐身份固定于启动，密钥只生成一次；
+/// 不同 CN 各自缓存）。初始化失败 = NLA 捕获不可用，退回 v1 记录行为，
+/// 绝不影响监听器存活。
+fn tls_acceptor(cn: &str) -> Option<TlsAcceptor> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<TlsAcceptor>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .entry(cn.to_string())
+        .or_insert_with(|| build_acceptor(cn))
         .clone()
 }
 
@@ -280,8 +312,15 @@ where
     Ok(Some(frame))
 }
 
-pub(crate) async fn rdp_session(stream: TcpStream) -> std::io::Result<SessionOutcome> {
+pub(crate) async fn rdp_session(
+    stream: TcpStream,
+    fp: &FingerprintConfig,
+    shell_hostname: &str,
+) -> std::io::Result<SessionOutcome> {
     let mut s = stream;
+    let identity = cert_cn(fp, shell_hostname);
+    // CredSSP type2 的计算机名与证书 CN 同源，但用 NetBIOS 短名语义
+    let server = netbios_name(identity);
     // 读 TPKT：先 4 字节头，再按长度取 X.224 PDU
     let mut head = [0u8; 4];
     tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut head))
@@ -348,8 +387,8 @@ pub(crate) async fn rdp_session(stream: TcpStream) -> std::io::Result<SessionOut
     ];
 
     if wants_nla {
-        if let Some(acceptor) = tls_acceptor() {
-            return nla_phase(s, acceptor, full, client, interaction).await;
+        if let Some(acceptor) = tls_acceptor(identity) {
+            return nla_phase(s, acceptor, full, client, interaction, server).await;
         }
         // TLS 初始化失败：退回 v1 记录行为
         interaction.push(aisafeguard_core::event::ShellStep {
@@ -382,6 +421,7 @@ async fn nla_phase(
     full: Vec<u8>,
     client: String,
     mut interaction: Vec<aisafeguard_core::event::ShellStep>,
+    server: &str,
 ) -> std::io::Result<SessionOutcome> {
     let tls = match acceptor.accept(s).await {
         Ok(tls) => {
@@ -426,7 +466,7 @@ async fn nla_phase(
         match ntlm_msg_type(&blob) {
             Some(1) => {
                 let challenge = rand::random::<[u8; 8]>();
-                let type2 = crate::smb::build_ntlm_type2(&challenge, "TERMSRV", "AISAFEGUARD");
+                let type2 = crate::smb::build_ntlm_type2(&challenge, "TERMSRV", server);
                 tls.write_all(&tsrequest_nego(&type2)).await?;
                 interaction.push(aisafeguard_core::event::ShellStep {
                     command: "credssp-nego".into(),
@@ -490,6 +530,88 @@ fn redact(head: &[u8], followup: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T3c：证书 CN 来自 fingerprint.rdp_cert_cn；空串回退 shell.hostname，
+    /// hostname 也为空再回退 ShellConfig 默认。配置值必须真实进入证书 DER。
+    #[test]
+    fn cert_cn_follows_config_and_falls_back_to_hostname() {
+        let default_fp = FingerprintConfig::default();
+        assert_eq!(cert_cn(&default_fp, "debian-11"), "debian-11");
+        assert_eq!(cert_cn(&default_fp, "win-rdp-02"), "win-rdp-02");
+        assert_eq!(
+            cert_cn(&default_fp, ""),
+            aisafeguard_core::config::ShellConfig::DEFAULT_HOSTNAME
+        );
+
+        let fp = FingerprintConfig {
+            rdp_cert_cn: "win-rdp-01.corp.internal".into(),
+            ..Default::default()
+        };
+        assert_eq!(cert_cn(&fp, "debian-11"), "win-rdp-01.corp.internal");
+
+        let key = rcgen::KeyPair::generate().expect("key");
+        let cert = cert_params(cert_cn(&fp, "debian-11"))
+            .self_signed(&key)
+            .expect("自签证书");
+        let der = cert.der().as_ref();
+        assert!(
+            der.windows("win-rdp-01.corp.internal".len())
+                .any(|w| w == b"win-rdp-01.corp.internal"),
+            "配置的 CN 必须出现在证书 DER 中"
+        );
+    }
+
+    /// P1-1：NLA CredSSP type2 的 MsvAvNbComputerName 与证书 CN 同源——
+    /// 点分 FQDN 取第一段（NetBIOS 短名），空配置回退 shell.hostname。
+    #[test]
+    fn nla_type2_computer_name_matches_fingerprint_identity() {
+        let fp = FingerprintConfig {
+            rdp_cert_cn: "win-rdp-01.corp.internal".into(),
+            ..Default::default()
+        };
+        let server = netbios_name(cert_cn(&fp, "debian-11"));
+        assert_eq!(server, "win-rdp-01");
+        let blob = crate::smb::build_ntlm_type2(&[0u8; 8], "TERMSRV", server);
+        assert_eq!(
+            av_computer_name(&blob),
+            "win-rdp-01",
+            "type2 的 MsvAvNbComputerName 必须使用配置身份"
+        );
+
+        // 空配置：回退 shell.hostname 原值（无点号时保持原样）
+        let default_fp = FingerprintConfig::default();
+        let fallback = netbios_name(cert_cn(&default_fp, "debian-11"));
+        assert_eq!(fallback, "debian-11");
+        let blob = crate::smb::build_ntlm_type2(&[0u8; 8], "TERMSRV", fallback);
+        assert_eq!(av_computer_name(&blob), "debian-11");
+    }
+
+    /// 解析 NTLMSSP type2 的 MsvAvNbComputerName（target info AV pair type 1）。
+    fn av_computer_name(blob: &[u8]) -> String {
+        assert_eq!(&blob[..8], b"NTLMSSP\0");
+        let u16le = |at: usize| u16::from_le_bytes([blob[at], blob[at + 1]]);
+        let u32le =
+            |at: usize| u32::from_le_bytes([blob[at], blob[at + 1], blob[at + 2], blob[at + 3]]);
+        let info_len = u16le(40) as usize;
+        let info_off = u32le(44) as usize;
+        let info = &blob[info_off..info_off + info_len];
+        let mut i = 0;
+        while i + 4 <= info.len() {
+            let av_type = u16::from_le_bytes([info[i], info[i + 1]]);
+            let av_len = u16::from_le_bytes([info[i + 2], info[i + 3]]) as usize;
+            if av_type == 1 {
+                let (pairs, _) = info[i + 4..i + 4 + av_len].as_chunks::<2>();
+                return String::from_utf16_lossy(
+                    &pairs
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect::<Vec<u16>>(),
+                );
+            }
+            i += 4 + av_len;
+        }
+        panic!("type2 缺少 MsvAvNbComputerName");
+    }
 
     #[test]
     fn parse_cr_with_cookie_and_nego() {

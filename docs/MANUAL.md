@@ -118,8 +118,11 @@ AI-SafeGuard 是一台装在你自己电脑上的**终端入侵诱捕与自动�
 ### 改对外标识（banner）
 
 `config.toml` 的 `[honeypot.fingerprint]` 里可以改 SSH 版本串、Telnet 问候语、
-MySQL 版本、HTTP Server 头——建议抄你环境里真实服务的版本。改得好能降低被
-指纹库认出的概率，但不承诺对抗主动探测（详见 `docs/deployment.md`）。
+MySQL 版本、HTTP Server 头、Docker/Elasticsearch 版本与集群名、MCP 服务名与
+版本。SMB 服务器名（`smb_server_name`）与 RDP 证书 CN（`rdp_cert_cn`）默认
+留空 = 跟随假 Shell 主机名（`[honeypot.shell].hostname`，默认 `debian-11`），
+也可显式填写。建议抄你环境里真实服务的版本。改得好能降低被指纹库认出的
+概率，但不承诺对抗主动探测（详见 `docs/deployment.md`）。
 
 ### 开启 AI 分析
 
