@@ -238,6 +238,10 @@
       </p>
       <div id="prop-msg" style="margin-bottom:8px"></div>
       <table id="prop"></table>
+      <div id="prop-foot" class="hint" style="margin-top:8px;display:flex;align-items:center;gap:12px">
+        <button class="act ghost" id="prop-more" hidden><span data-i18n="加载更多">加载更多</span></button>
+        <span id="prop-loaded"></span>
+      </div>
     </div>
 
     <div id="tab-review" hidden>
@@ -307,6 +311,7 @@ const EN = {
   '永不自动应用': 'never auto-applied',
   '保存策略': 'Save Policy',
   '全部状态': 'All statuses', '待处理': 'Pending', '已应用': 'Applied', '已驳回': 'Dismissed',
+  '处理中': 'Applying', '加载中…': 'Loading…',
   '保存': 'Save', '放弃并重新加载': 'Discard & Reload', '重启服务': 'Restart Service',
   '24h 命中': 'Hits 24h', '24h 攻击者': 'Attackers 24h', '事件总数': 'Total Events', '独立来源': 'Unique Sources',
   '待处理建议': 'Pending Proposals', '生效规则': 'Active Rules',
@@ -327,6 +332,10 @@ const EN = {
   '严重度': 'Severity', '动作': 'Action', '理由': 'Reason',
   '暂无事件': 'No events yet', '暂无数据': 'No data yet', '当前无封禁规则': 'No active block rules',
   '无监听': 'No listeners', '暂无建议': 'No proposals yet',
+  '加载更多': 'Load more', '已加载 ': 'Loaded ', ' 条': ' proposals',
+  '（没有更多）': ' (no more)', '，还有更多': ', more available',
+  '（已达 500 条上限）': ' (500-row limit reached)',
+  '没有更早的建议了': 'No older proposals',
   '详情': 'Detail', '停止': 'Stop', '启动': 'Start',
   '已封禁·': 'Banned·', '无期限': 'no expiry', '即将到期': 'expiring', '剩': '', '分': 'm',
   '检测引擎': 'Engine', 'AI灰度': 'AI trial', '情报': 'Intel', '人工': 'Manual', '组织': 'Org',
@@ -459,6 +468,11 @@ const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem(TK_KEY) || '';
 let evTimer = null, dashTimer = null, propTimer = null, fwTimer = null, cfgDirty = false;
 let lastPropRows = [];
+// 服务端筛选 + 游标翻页（T2c）：propRows 为已加载的累积列表，游标取最后一条 id；
+// propFilter 记录列表对应的筛选值（切换即重置），propNoMore 表示已无更早数据。
+let propRows = [], propFilter = null, propNoMore = false, propGen = 0;
+let propLoading = false, propBulkBusy = false;
+const PROP_PAGE = 100, PROP_MAX = 500; // 与 API limit 上限一致
 let blockInfo = new Map(); // 已封禁 IP → 徽标口径规则行（剩余最长/无期限优先，来自 /api/rules）
 // 展开状态跨轮询保持：重渲染时按 Set 恢复展开行（用户点开即保持，再点收起）
 const expandedEv = new Set(), expandedProp = new Set(), expandedGeo = new Set();
@@ -820,19 +834,14 @@ $('ev').addEventListener('click', (e) => {
 /* ---------- 建议 ---------- */
 function propBadge(st) {
   return st === 'pending' ? '<span class="badge warn">' + t('待处理') + '</span>'
+       : st === 'applying' ? '<span class="badge acc">' + t('处理中') + '</span>'
        : st === 'applied'  ? '<span class="badge ok">' + t('已应用') + '</span>'
        : '<span class="badge err">' + t('已驳回') + '</span>';
 }
-async function refreshProp() {
-  if ($('prop-pause').checked || $('tab-prop').hidden) return;
-  let rows;
-  try { rows = await api('/api/proposals'); setConn(true); }
-  catch (e) { setConn(false); return; }
-  lastPropRows = rows;
-
-  const f = $('prop-status').value;
-  const view = rows.filter((p) => !f || p.status === f);
-  const body = view.map((p) => {
+// 服务端筛选后渲染整份已加载列表；「加载更多」由底部按钮追加下一页
+function renderProp() {
+  lastPropRows = propRows;
+  const body = propRows.map((p) => {
     const sev = (p.severity === 'high' || p.severity === 'critical') ? 'err'
               : p.severity === 'medium' ? 'warn' : 'acc';
     const acts = p.status === 'pending'
@@ -857,41 +866,121 @@ async function refreshProp() {
   }).join('');
   setHtml('prop', $('prop'), '<tr><th>' + t('时间') + '</th><th>' + t('严重度') + '</th><th>' + t('动作') + '</th><th>' + t('目标') + '</th><th>' + t('理由') + '</th><th>' + t('状态') + '</th><th>' + t('操作') + '</th></tr>' +
     (body || '<tr><td colspan="7" class="hint">' + t('暂无建议') + '</td></tr>'));
+  $('prop-more').hidden = propLoading || !propRows.length || propNoMore || propRows.length >= PROP_MAX;
+  $('prop-loaded').textContent = propLoading ? t('加载中…')
+    : t('已加载 ') + propRows.length + t(' 条') +
+      (propNoMore ? t('（没有更多）')
+        : propRows.length >= PROP_MAX ? t('（已达 500 条上限）') : t('，还有更多'));
 }
+// 追加并按 id 去重（轮询替换列表后旧游标可能带回已显示的行）
+function appendPropRows(rows) {
+  const seen = new Set(propRows.map((p) => p.id));
+  return propRows.concat(rows.filter((p) => !seen.has(p.id))).slice(0, PROP_MAX);
+}
+// force=true：显式切换筛选时即使「暂停刷新」也立即拉取（暂停只停自动轮询）
+async function refreshProp(force = false) {
+  const f = $('prop-status').value;
+  // 筛选变化：先重置内部列表/游标（暂停或隐藏时也必须重置，避免旧筛选行被
+  // 「加载更多」续拉混合），并立即渲染空/加载态
+  if (f !== propFilter) {
+    propRows = []; propFilter = f; propNoMore = true; propGen++;
+    propLoading = true;
+    renderProp();
+  }
+  if (!force && ($('prop-pause').checked || $('tab-prop').hidden)) {
+    if (propLoading) { propLoading = false; renderProp(); }
+    return;
+  }
+  // 刷新「已加载范围」而非永远回第一页，保持翻页位置；首页/轮询统一取 100+1
+  // 探测「还有更多」——恰好取满整页时才能区分「刚好到底」与「还有」。
+  // 已到 500 上限时不再探测（API clamp 500，也取不到第 501 条）。
+  const base = Math.max(propRows.length, PROP_PAGE);
+  const probe = propRows.length < PROP_MAX;
+  const limit = probe ? Math.min(base + 1, PROP_MAX) : PROP_MAX;
+  const gen = propGen;
+  let rows;
+  try { rows = await api('/api/proposals?limit=' + limit + (f ? '&status=' + encodeURIComponent(f) : '')); setConn(true); }
+  catch (e) { setConn(false); propLoading = false; renderProp(); return; }
+  // 请求期间切了筛选或追加了新页：丢弃过期响应（否则会覆盖「加载更多」结果）
+  if (gen !== propGen || f !== $('prop-status').value) return;
+  const more = probe && rows.length === limit;
+  if (rows.length > base) rows.length = base; // 探测行只用于判断，渲染截回 base
+  propRows = rows;
+  // 到上限时保留上次结论（P3-3：恰好 500 且无更多优先显示「没有更多」）
+  if (probe) propNoMore = !more;
+  propLoading = false;
+  renderProp();
+}
+// 加载更多：以当前列表最后一条 id 为 before 拉下一页（100+1 探测）并追加
+$('prop-more').onclick = async () => {
+  if (propLoading || !propRows.length || propRows.length >= PROP_MAX) return;
+  const f = propFilter; // 用内部筛选状态，避免与下拉框瞬时值混用
+  const rowsAtStart = propRows;
+  const gen = propGen;
+  const before = rowsAtStart[rowsAtStart.length - 1].id;
+  const btn = $('prop-more');
+  btn.disabled = true;
+  try {
+    const rows = await api('/api/proposals?limit=' + (PROP_PAGE + 1) +
+      (f ? '&status=' + encodeURIComponent(f) : '') + '&before=' + encodeURIComponent(before));
+    setConn(true);
+    // 代际/列表身份/筛选三重校验：期间轮询替换了列表或切了筛选 → 丢弃旧游标结果
+    if (gen !== propGen || propRows !== rowsAtStart || f !== propFilter ||
+        f !== $('prop-status').value) return;
+    propGen++; // 作废在途轮询响应，避免刚追加的页被旧列表覆盖
+    const page = rows.slice(0, PROP_PAGE); // 第 101 条仅用于判断还有更多
+    propRows = appendPropRows(page);
+    propNoMore = rows.length <= PROP_PAGE;
+    renderProp();
+    if (!rows.length) showPropMsg(t('没有更早的建议了'));
+  } catch (e) {
+    setConn(false);
+    showPropMsg(t('操作失败：') + e.message);
+  } finally { btn.disabled = false; }
+};
 function showPropMsg(text) { $('prop-msg').textContent = text; }
 // 批量驳回低危（F795 积压治理）：筛选范围内 medium 及以下、目标未封禁的 pending
 // ——高危与已封禁目标的建议保留人工裁量；逐条走既有 dismiss API（失败计数汇报）
 $('prop-bulk').onclick = async () => {
-  await refreshDash(); // 先拉最新规则集重建 blockInfo，避免用陈旧封禁状态误判
-  await refreshProp();
-  const f = $('prop-status').value;
-  const targets = lastPropRows.filter((p) =>
-    p.status === 'pending' && (f === '' || f === p.status) &&
-    (p.severity === 'low' || p.severity === 'medium') &&
-    !blockInfo.has(p.remote_ip));
-  if (!targets.length) return showPropMsg(t('没有可批量驳回的低危待处理建议（高危或已被封禁目标的建议保留人工）'));
-  if (!confirm(t('批量驳回 ') + targets.length + t(' 条 medium 及以下待处理建议？目标未封禁的才会被驳回，确认？'))) return;
-  // T3：批量只弹一次原因（必填），批量请求不标误报
-  const reason = prompt(t('批量驳回原因（必填，逐条落库）：'));
-  if (reason === null) return;
-  const r = reason.trim();
-  if (!r) return showPropMsg(t('批量驳回已中止：原因不能为空'));
-  let ok = 0, fail = 0;
-  for (const p of targets) {
-    try {
-      const res = await api('/api/proposals/' + p.id + '/dismiss', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason: r, false_positive: false }),
-      });
-      // 只有真正发生状态变更才算成功（并发下被他处处理的不计）
-      if (res.changed) ok++; else fail++;
-    } catch (_) { fail++; }
+  if (propBulkBusy) return; // 防重入：批量执行期间按钮禁用
+  propBulkBusy = true;
+  const btn = $('prop-bulk');
+  btn.disabled = true;
+  try {
+    await refreshDash(); // 先拉最新规则集重建 blockInfo，避免用陈旧封禁状态误判
+    await refreshProp();
+    const f = $('prop-status').value;
+    const targets = lastPropRows.filter((p) =>
+      p.status === 'pending' && (f === '' || f === p.status) &&
+      (p.severity === 'low' || p.severity === 'medium') &&
+      !blockInfo.has(p.remote_ip));
+    if (!targets.length) return showPropMsg(t('没有可批量驳回的低危待处理建议（高危或已被封禁目标的建议保留人工）'));
+    if (!confirm(t('批量驳回 ') + targets.length + t(' 条 medium 及以下待处理建议？目标未封禁的才会被驳回，确认？'))) return;
+    // T3：批量只弹一次原因（必填），批量请求不标误报
+    const reason = prompt(t('批量驳回原因（必填，逐条落库）：'));
+    if (reason === null) return;
+    const r = reason.trim();
+    if (!r) return showPropMsg(t('批量驳回已中止：原因不能为空'));
+    let ok = 0, fail = 0;
+    for (const p of targets) {
+      try {
+        const res = await api('/api/proposals/' + p.id + '/dismiss', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: r, false_positive: false }),
+        });
+        // 只有真正发生状态变更才算成功（并发下被他处处理的不计）
+        if (res.changed) ok++; else fail++;
+      } catch (_) { fail++; }
+    }
+    showPropMsg(t('批量驳回完成：成功 ') + ok + (fail ? t(' · 失败 ') + fail : ''));
+    refreshProp();
+  } finally {
+    propBulkBusy = false;
+    btn.disabled = false;
   }
-  showPropMsg(t('批量驳回完成：成功 ') + ok + (fail ? t(' · 失败 ') + fail : ''));
-  refreshProp();
 };
-$('prop-status').addEventListener('change', refreshProp);
+$('prop-status').addEventListener('change', () => refreshProp(true));
 $('prop').addEventListener('click', async (e) => {
   const apply = e.target.closest('button[data-apply]');
   const dismiss = e.target.closest('button[data-dismiss]');

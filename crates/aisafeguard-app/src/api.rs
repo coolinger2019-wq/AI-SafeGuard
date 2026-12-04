@@ -326,6 +326,114 @@ mod dismiss_body_tests {
     }
 }
 
+#[cfg(test)]
+mod proposals_query_tests {
+    use super::{ProposalsPage, ProposalsQuery, parse_proposals_query};
+
+    fn raw(status: Option<&str>, limit: Option<&str>, before: Option<&str>) -> ProposalsQuery {
+        ProposalsQuery {
+            status: status.map(str::to_string),
+            limit: limit.map(str::to_string),
+            before: before.map(str::to_string),
+        }
+    }
+
+    /// T2c：无参调用形状不变——全部状态、100 条、第一页；空串按缺省处理。
+    #[test]
+    fn defaults_are_all_status_limit_100_first_page() {
+        let want = ProposalsPage {
+            status: None,
+            limit: 100,
+            before: None,
+        };
+        assert_eq!(parse_proposals_query(raw(None, None, None)).unwrap(), want);
+        assert_eq!(
+            parse_proposals_query(raw(Some(""), Some(""), Some(""))).unwrap(),
+            want
+        );
+    }
+
+    #[test]
+    fn accepts_known_status_limit_and_before() {
+        assert_eq!(
+            parse_proposals_query(raw(Some("pending"), Some("50"), Some("42"))).unwrap(),
+            ProposalsPage {
+                status: Some("pending".into()),
+                limit: 50,
+                before: Some(42),
+            }
+        );
+        for s in ["pending", "applied", "dismissed", "applying"] {
+            assert_eq!(
+                parse_proposals_query(raw(Some(s), None, None))
+                    .unwrap()
+                    .status
+                    .as_deref(),
+                Some(s),
+                "真实状态（含瞬态 applying）必须可查询"
+            );
+        }
+        assert_eq!(
+            parse_proposals_query(raw(None, None, Some("1")))
+                .unwrap()
+                .before,
+            Some(1)
+        );
+    }
+
+    /// 非法 status = 400 中文错误（指明字段与原值）。
+    #[test]
+    fn rejects_unknown_status() {
+        for bad in ["PENDING", "all", "done", " pending"] {
+            let err = parse_proposals_query(raw(Some(bad), None, None))
+                .expect_err("非法 status 必须拒绝");
+            assert!(err.contains("status"), "错误需指出字段: {err}");
+            assert!(err.contains(bad), "错误需带原值: {err}");
+        }
+    }
+
+    /// limit 超出范围 clamp 到 1..=500，而不是报错。
+    #[test]
+    fn clamps_limit_to_1_500() {
+        for (given, want) in [
+            ("0", 1),
+            ("1", 1),
+            ("100", 100),
+            ("500", 500),
+            ("501", 500),
+            ("999999", 500),
+        ] {
+            assert_eq!(
+                parse_proposals_query(raw(None, Some(given), None))
+                    .unwrap()
+                    .limit,
+                want,
+                "limit={given} 应 clamp 到 {want}"
+            );
+        }
+    }
+
+    /// limit 非数字 / before 非数字或非正数 = 400 中文错误。
+    #[test]
+    fn rejects_bad_limit_and_before() {
+        for bad in ["abc", "-1", "1.5"] {
+            let err = parse_proposals_query(raw(None, Some(bad), None))
+                .expect_err("非数字 limit 必须拒绝");
+            assert!(err.contains("limit"), "错误需指出字段: {err}");
+        }
+        for bad in ["abc", "1.5"] {
+            let err = parse_proposals_query(raw(None, None, Some(bad)))
+                .expect_err("非数字 before 必须拒绝");
+            assert!(err.contains("before"), "错误需指出字段: {err}");
+        }
+        for bad in ["0", "-7"] {
+            let err = parse_proposals_query(raw(None, None, Some(bad)))
+                .expect_err("非正数 before 必须拒绝");
+            assert!(err.contains("before"), "错误需指出字段: {err}");
+        }
+    }
+}
+
 fn err_resp(e: aisafeguard_core::error::Error) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -518,8 +626,74 @@ async fn remove_rule(State(s): State<AppState>, Path(id): Path<i64>) -> Response
     }
 }
 
-async fn list_proposals(State(s): State<AppState>) -> Response {
-    match s.engine.list_proposals(None, 100) {
+/// `GET /api/proposals` 查询参数（T2c）：字段全按字符串收下再统一校验，
+/// 不走 Option<u32> 反序列化——axum 的默认拒绝是英文 400，而非法值要回中文。
+/// 已知边界：重复查询参数（如 `?status=a&status=b`）由 axum/serde_urlencoded
+/// 的默认 rejection 返回英文 400，不在本函数校验范围内。
+#[derive(Deserialize, Default)]
+struct ProposalsQuery {
+    status: Option<String>,
+    limit: Option<String>,
+    before: Option<String>,
+}
+
+/// 校验后的提案分页参数。
+#[derive(Debug, PartialEq)]
+struct ProposalsPage {
+    status: Option<String>,
+    limit: u32,
+    before: Option<i64>,
+}
+
+/// 解析提案列表查询参数（纯函数，单测覆盖默认值/clamp/非法值）：
+/// status 缺省或空 = 全部，接受 pending/applied/dismissed/applying
+/// （applying 是应用中的真实瞬态，查询语义正常）；
+/// limit 缺省 100，clamp 到 1..=500；before 缺省 None，必须是正整数 id。
+fn parse_proposals_query(q: ProposalsQuery) -> std::result::Result<ProposalsPage, String> {
+    let status = match q.status.as_deref() {
+        None | Some("") => None,
+        Some(s @ ("pending" | "applied" | "dismissed" | "applying")) => Some(s.to_string()),
+        Some(other) => {
+            return Err(format!(
+                "status 必须是 pending/applied/dismissed/applying（缺省为全部），得到 {other}"
+            ));
+        }
+    };
+    let limit = match q.limit.as_deref() {
+        None | Some("") => 100,
+        Some(s) => s
+            .parse::<u32>()
+            .map_err(|_| format!("limit 必须是整数，得到 {s}"))?,
+    };
+    let limit = limit.clamp(1, 500);
+    let before = match q.before.as_deref() {
+        None | Some("") => None,
+        Some(s) => {
+            let id: i64 = s
+                .parse()
+                .map_err(|_| format!("before 必须是正整数 id，得到 {s}"))?;
+            if id <= 0 {
+                return Err(format!("before 必须是正整数 id，得到 {s}"));
+            }
+            Some(id)
+        }
+    };
+    Ok(ProposalsPage {
+        status,
+        limit,
+        before,
+    })
+}
+
+async fn list_proposals(State(s): State<AppState>, Query(q): Query<ProposalsQuery>) -> Response {
+    let page = match parse_proposals_query(q) {
+        Ok(page) => page,
+        Err(msg) => return err_resp(aisafeguard_core::error::Error::Config(msg)),
+    };
+    match s
+        .engine
+        .list_proposals_page(page.status.as_deref(), page.before, page.limit)
+    {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => err_resp(e),
     }

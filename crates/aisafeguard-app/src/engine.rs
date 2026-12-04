@@ -905,6 +905,17 @@ impl EngineHandle {
         self.store.list_proposals(status, limit)
     }
 
+    /// 提案分页查询（T2c）：按 id 降序游标翻页，before=None 为第一页。
+    /// 直接复用 store 的游标实现（T6），API/Web 人工 triage 用。
+    pub fn list_proposals_page(
+        &self,
+        status: Option<&str>,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<ProposalRow>> {
+        self.store.list_proposals_before(status, before, limit)
+    }
+
     /// F804：近 since 秒已应用提案随机抽样 n 条（每日复核用）。
     pub fn sample_recent_applied(&self, n: u32, since: i64) -> Result<Vec<ProposalRow>> {
         self.store.sample_recent_applied(n, since)
