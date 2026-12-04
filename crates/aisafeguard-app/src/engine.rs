@@ -503,6 +503,15 @@ pub struct MetricsSnapshot {
     /// pending 中 high/critical 条数（全量口径：含超期保留项与未超期项）
     pub proposals_pending_high_critical: i64,
     pub suggestions_pending: i64,
+    /// 滚动 24h 内创建且尚未删除的 origin=ai 规则数（与 auto_apply 日限额
+    /// 同一口径 `ai_rules_since(now-86400)`）。cap 约束的是该存量——TTL 到期
+    /// 删行或滑出 24h 窗口都会释放额度，不是每日应用次数；短 TTL 轮换允许日
+    /// 应用量 > cap。
+    pub ai_rules_live_24h: i64,
+    /// 滚动 24h 内 `proposal_applied` 事件数（实际应用次数）。该事件也含组织
+    /// 建议应用与 credential_spray 战役确认，不能唯一归因于日限/TTL 轮换；
+    /// 与 ai_rules_live_24h 对照仅作量级参考。
+    pub ai_applied_24h: i64,
     /// 事件总线累计丢失事件数（证据空窗；重启清零）
     pub bus_lag_total: u64,
     pub uptime_secs: u64,
@@ -853,6 +862,15 @@ impl EngineHandle {
                 .iter()
                 .filter(|s| s.status == "pending")
                 .count() as i64,
+            // cap 占用口径：滚动 24h 内创建且尚未删除的 origin=ai 规则数
+            // （TTL 到期删行或滑出 24h 窗口都会释放额度），不是每日应用次数
+            ai_rules_live_24h: self.store.ai_rules_since(now_ts() - 86_400).unwrap_or(0),
+            // 实际应用次数（含组织建议应用/credential_spray 战役确认，非唯一
+            // 归因）；41/天 的应用量不代表日限失效
+            ai_applied_24h: self
+                .store
+                .count_events_kind_since("proposal_applied", now_ts() - 86_400)
+                .unwrap_or(0),
             bus_lag_total: self.bus_lag_total.load(Ordering::Relaxed),
             uptime_secs: self.started.elapsed().as_secs(),
             version: self.version.to_string(),
@@ -2874,6 +2892,52 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// AI 提示词采样条数：每轮只取最新 N 条 honeypot_hit 进 prompt。
+/// 900s 固定节拍窗口实测均值 30.7 条命中/15.6 个来源；20 条漏采 33.0%、
+/// 唯一 IP 覆盖 66.8%，40 条漏采降到 10.9%、覆盖 86.4%（被截断窗口
+/// 421/674 → 170/674）。60 条可达 93.7% 但 token 成本更高，先上 40 观察
+/// 1-2 周。payload 先按 ai.max_snippet_chars 截断，总字符另由
+/// AI_PROMPT_MAX_CHARS 兜底；若调整 ai.analyze_interval_secs，需按同口径
+/// 重新评估本值。
+pub const AI_PROMPT_HITS: u32 = 40;
+
+/// prompt `<events>` 段总字符预算（JSON 开销近似计入）。单条 payload 已按
+/// ai.max_snippet_chars 截断（配置层上限 2000），但 40 条 × 2000 字符仍可能
+/// 膨胀到 80KB+；这里再加一层总量保护：从最新事件开始追加，累计超预算即
+/// 停止追加更旧事件，至少保留 1 条（攻击者最新行为必须进 prompt）。
+pub const AI_PROMPT_MAX_CHARS: usize = 64 * 1024;
+
+/// 取送评蜜罐命中（最近 AI_PROMPT_HITS 条，新→旧）。单独成函数：上限只在此
+/// 处定义，测试用临时 store 插 60 条验证截断；run_analysis 不得另写数字。
+fn prompt_honeypot_hits(store: &Store) -> Result<Vec<EventRow>> {
+    store.recent_honeypot_hits(AI_PROMPT_HITS)
+}
+
+/// 蜜罐命中 → prompt `<events>` 段 JSON（payload 按配置截断，总量按预算截断）。
+/// 纯函数，单测直接断言条数、总量上限与最新事件保留。
+fn prompt_events_json(hits: &[EventRow], max_snippet_chars: usize) -> String {
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    // "[]" 两个字符起步；每条按序列化长度 + 1（逗号）保守累计，略高估以
+    // 保证实际输出不越预算（首条允许超预算——至少保留 1 条）。
+    let mut used = 2usize;
+    for h in hits {
+        let entry = serde_json::json!({
+            "ts": h.ts,
+            "listener": h.listener,
+            "remote_ip": h.remote_ip,
+            "summary": h.summary,
+            "payload": truncate(&h.payload, max_snippet_chars),
+        });
+        let cost = entry.to_string().chars().count() + 1;
+        if !entries.is_empty() && used + cost > AI_PROMPT_MAX_CHARS {
+            break;
+        }
+        used += cost;
+        entries.push(entry);
+    }
+    serde_json::Value::Array(entries).to_string()
+}
+
 async fn run_analysis(eng: &Arc<EngineHandle>) {
     let cfg = eng.config();
     let key = cfg.ai.effective_key();
@@ -2899,7 +2963,7 @@ async fn run_analysis(eng: &Arc<EngineHandle>) {
     }
 
     let stats = eng.store.stats_since(now_ts() - 86400).unwrap_or_default();
-    let hits = match eng.store.recent_honeypot_hits(20) {
+    let hits = match prompt_honeypot_hits(&eng.store) {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("读取事件失败: {e}");
@@ -2913,18 +2977,7 @@ async fn run_analysis(eng: &Arc<EngineHandle>) {
         }
     };
     let max_chars = cfg.ai.max_snippet_chars;
-    let events_json = serde_json::json!(
-        hits.iter()
-            .map(|h| serde_json::json!({
-                "ts": h.ts,
-                "listener": h.listener,
-                "remote_ip": h.remote_ip,
-                "summary": h.summary,
-                "payload": truncate(&h.payload, max_chars),
-            }))
-            .collect::<Vec<_>>()
-    )
-    .to_string();
+    let events_json = prompt_events_json(&hits, max_chars);
     // 蜜罐上下文增强（0.5.11 H310）：有则附带，无则不阻塞——
     // ① 中交互会话逐命令序列
     let interactions_json = serde_json::json!(
@@ -4225,6 +4278,35 @@ mod tests {
                     None,
                 )
                 .unwrap();
+            // T5c：cap 占用口径含 origin=ai 规则（滚动 24h 创建且未删除）
+            eng.store
+                .insert_rule(
+                    "asg-metrics-ai",
+                    "in",
+                    "any",
+                    "5.5.5.5",
+                    None,
+                    "ai",
+                    "AI 自动封禁",
+                    "",
+                    Some(now_ts() + 60),
+                )
+                .unwrap();
+            eng.store
+                .insert_event(&SecurityEvent::ProposalApplied {
+                    ts: now_ts(),
+                    proposal_id: 1,
+                    rule_name: "asg-metrics-ai".into(),
+                })
+                .unwrap();
+            // T5c 24h 边界：早于窗口 1 秒的应用事件不计入
+            eng.store
+                .insert_event(&SecurityEvent::ProposalApplied {
+                    ts: now_ts() - 86_401,
+                    proposal_id: 2,
+                    rule_name: "asg-metrics-old".into(),
+                })
+                .unwrap();
             eng.store
                 .insert_suggestion(
                     "2026-01-01",
@@ -4249,6 +4331,11 @@ mod tests {
                 "totals_all 口径：任意 kind、remote_ip 非空"
             );
             assert_eq!(m.auto_block_total, 1, "只算 origin=engine，manual 不并入");
+            assert_eq!(
+                m.ai_rules_live_24h, 1,
+                "滚动 24h 内创建且未删除的 origin=ai 规则数"
+            );
+            assert_eq!(m.ai_applied_24h, 1, "窗内 1 条；now-86401 的应用事件不计入");
             assert_eq!(m.proposals_pending, 0);
             assert_eq!(m.suggestions_pending, 1);
             assert_eq!(m.bus_lag_total, 7);
@@ -4258,6 +4345,98 @@ mod tests {
             assert!(!m.xdp_attached, "测试引擎未启用 XDP");
             assert!(m.db_size_bytes > 0, "db 文件已建库应有尺寸");
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T5c：AI 采样上限——临时 store 插 60 条蜜罐命中，送评只取最新
+    /// AI_PROMPT_HITS（40）条，新→旧；prompt `<events>` JSON 数组同样不超上限。
+    #[test]
+    fn prompt_hits_capped_at_ai_prompt_hits() {
+        let dir = std::env::temp_dir().join(format!("asg-prompt-hits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let store = Store::open(&dir.join("aisafeguard.db")).expect("临时库");
+        for i in 0..60 {
+            store
+                .insert_event(&SecurityEvent::HoneypotHit {
+                    ts: 1000 + i,
+                    listener: "ssh".into(),
+                    kind: "ssh".into(),
+                    port: 2222,
+                    remote_ip: format!("10.0.0.{i}"),
+                    remote_port: 40000,
+                    summary: format!("hit-{i}"),
+                    payload: "x".repeat(256),
+                    http_hint: None,
+                    interaction: None,
+                })
+                .unwrap();
+        }
+
+        let hits = prompt_honeypot_hits(&store).expect("取数");
+        assert_eq!(
+            hits.len(),
+            AI_PROMPT_HITS as usize,
+            "60 条命中只送最新 {AI_PROMPT_HITS} 条"
+        );
+        assert_eq!(hits[0].summary, "hit-59", "按 id 新→旧取数");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&prompt_events_json(&hits, 64)).expect("合法 JSON");
+        let arr = json.as_array().expect("JSON 数组");
+        assert_eq!(arr.len(), AI_PROMPT_HITS as usize, "prompt 事件数不超上限");
+        assert_eq!(arr[0]["summary"], "hit-59", "prompt 首个事件是最新一条");
+        assert_eq!(
+            arr[0]["payload"].as_str().unwrap_or_default().len(),
+            64,
+            "payload 按 max_snippet_chars 截断"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T5c：prompt 总量预算——40 条 × 2000 字符 payload 远超 64KB，从最新事件
+    /// 开始追加到预算用尽即停；输出不越预算 + 单条余量，最新事件必须保留。
+    #[test]
+    fn prompt_events_json_respects_total_char_budget() {
+        let dir = std::env::temp_dir().join(format!("asg-prompt-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let store = Store::open(&dir.join("aisafeguard.db")).expect("临时库");
+        for i in 0..60 {
+            store
+                .insert_event(&SecurityEvent::HoneypotHit {
+                    ts: 1000 + i,
+                    listener: "ssh".into(),
+                    kind: "ssh".into(),
+                    port: 2222,
+                    remote_ip: format!("10.0.0.{i}"),
+                    remote_port: 40000,
+                    summary: format!("hit-{i}"),
+                    payload: "x".repeat(3000),
+                    http_hint: None,
+                    interaction: None,
+                })
+                .unwrap();
+        }
+
+        let hits = prompt_honeypot_hits(&store).expect("取数");
+        let text = prompt_events_json(&hits, 2000);
+        // 单条最坏开销 = 2000 字符 payload + 字段名/数字/转义；4KiB 余量足够
+        assert!(
+            text.len() <= AI_PROMPT_MAX_CHARS + 4 * 1024,
+            "prompt events 超总量预算: {} 字节",
+            text.len()
+        );
+        let json: serde_json::Value = serde_json::from_str(&text).expect("合法 JSON");
+        let arr = json.as_array().expect("JSON 数组");
+        assert!(!arr.is_empty(), "至少保留 1 条");
+        assert!(
+            arr.len() < AI_PROMPT_HITS as usize,
+            "大载荷必须触发总量截断"
+        );
+        assert_eq!(arr[0]["summary"], "hit-59", "最新事件必须保留");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

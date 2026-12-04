@@ -83,9 +83,20 @@ impl AisafeApp {
             }
         });
         ui.label(
-            RichText::new(t("分析内容仅为 24h 聚合统计与最近 20 条截断记录；建议需人工确认，蜜罐数据按不可信输入隔离。", "Analysis input is 24h aggregate stats and the latest 20 truncated records; proposals need human confirmation; honeypot data is treated as untrusted input."))
-                .size(type_scale::MICRO)
-                .color(text_dim()),
+            RichText::new(format!(
+                "{} {} {}",
+                t(
+                    "分析内容为 24h 聚合统计与最近",
+                    "Analysis input is 24h aggregate stats and the latest"
+                ),
+                crate::engine::AI_PROMPT_HITS,
+                t(
+                    "条截断记录；建议需人工确认，蜜罐数据按不可信输入隔离。",
+                    "truncated records; proposals need human confirmation; honeypot data is treated as untrusted input."
+                )
+            ))
+            .size(type_scale::MICRO)
+            .color(text_dim()),
         );
 
         ui.add_space(space::L);

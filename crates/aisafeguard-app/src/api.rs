@@ -179,6 +179,8 @@ mod metrics_tests {
             proposals_pending: 2,
             proposals_pending_high_critical: 1,
             suggestions_pending: 1,
+            ai_rules_live_24h: 30,
+            ai_applied_24h: 41,
             bus_lag_total: 4,
             uptime_secs: 3600,
             version: "test".into(),
@@ -206,6 +208,8 @@ mod metrics_tests {
             "proposals_pending 2",
             "proposals_pending_high_critical 1",
             "suggestions_pending 1",
+            "ai_rules_live_24h 30",
+            "ai_applied_24h 41",
             "bus_lag_total 4",
             "uptime_secs 3600",
             "db_size_bytes 2048",
@@ -256,6 +260,14 @@ mod metrics_tests {
             text.lines()
                 .any(|l| l == "proposals_pending_high_critical 0"),
             "缺少 proposals_pending_high_critical 0:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l == "ai_rules_live_24h 0"),
+            "缺少 ai_rules_live_24h 0:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l == "ai_applied_24h 0"),
+            "缺少 ai_applied_24h 0:\n{text}"
         );
         assert!(
             !text.contains("listener_hits_7d"),
@@ -496,6 +508,12 @@ fn render_metrics(m: &crate::engine::MetricsSnapshot) -> String {
             m.proposals_pending_high_critical,
         ),
         ("suggestions_pending", m.suggestions_pending),
+        // T5c AI 规则口径：live = 滚动 24h 内创建且尚未删除的 origin=ai 规则数
+        // （auto_apply 的 cap 占用；TTL 到期删行或滑出窗口都会释放额度，不是
+        // 每日应用次数）；applied = 24h 实际应用次数（含组织建议应用/
+        // credential_spray 战役确认，不能唯一归因日限/TTL 轮换）。
+        ("ai_rules_live_24h", m.ai_rules_live_24h),
+        ("ai_applied_24h", m.ai_applied_24h),
     ] {
         out.push_str(&format!("{name} {value}\n"));
     }

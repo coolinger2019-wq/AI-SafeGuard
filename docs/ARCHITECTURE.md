@@ -40,7 +40,7 @@ AI-SafeGuard 是一个用 Rust 编写的模块化终端安全软件。0.1 版本
 
 1. 攻击者连接蜜罐端口（SSH/HTTP/Telnet/通用捕获）→ 产出 `SecurityEvent::HoneypotHit`
 2. 事件经 EventBus 广播：入库（SQLite）+ GUI 实时滚动 + API 可查
-3. 定时/手动触发 AI 分析：汇总 24h 统计 + 最近 20 条原始记录 → LLM
+3. 定时/手动触发 AI 分析：汇总 24h 统计 + 最近 40 条原始记录（`AI_PROMPT_HITS`）→ LLM
 4. LLM 返回**严格 schema 的封禁建议**（仅 block、方向、IP/端口、严重度），解析层做 allowlist 校验后入库为 `pending` 建议
 5. 人工在界面确认（或开启自动应用且严重度达标）→ `windows_firewall` 通过 COM API 添加 `aisafeguard-blk-*` 规则
 6. 全程留痕：ai_runs 表记录每次 AI 调用结果，规则表记录来源（manual / ai）
