@@ -508,3 +508,46 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - Wave 3：T5c（依 T1c；可能为 no-op）→ T6c 发版部署（顺序）
 - Wave 4：T7c 收尾
 - 每个任务后独立 code-reviewer；修复后提交；发版前最终门禁
+
+## 执行结果（2026-12-04 第三批）
+
+- **T1c 数据评估（含独立复核，多项修正）**：①AI 900s 是固定节拍（674 次/7d，
+  ok 636），非饱和；每轮只送最新 20 条蜜罐事件，900s 窗口均值 30.7 条/15.6 IP，
+  20 条导致 33.0% 窗口内 IP 漏采、7d 唯一 IP 覆盖 66.8%；**窗口 20→40** 漏采
+  降到 10.9%、覆盖 86.4%（60 可到 93.7% 但成本更高，观察 1-2 周再定）②cap
+  语义确认=滚动 24h 内创建且未删除的 AI 规则数；7d 应用 294（首犯 157，900s
+  试封仅 4），24h 应用可超 cap；cap 保持 30（提 40 仅多解锁约 10-17 条，pending
+  主体无证据）③TTL 保持 3d（复核修正：30d 稳态 836/6.5x 不可复现；无条件重封率
+  约 44-59%，非 73.8%）④capture 15 保持（detect 层已覆盖 5-14；7d 该段仅 2 条、
+  两层重叠 0；降阈值只增事件不增封禁，+1907 上界不可复现）⑤高危 pending 55 条
+  (52 IP)，同 (IP,port) 新提案 0 是判重键结构结果，异端口 7 条
+- **T2c 提案分页+状态筛选** ✅ bcd7d61：GET /api/proposals?
+  status/limit/before（游标复用，无参形状不变）；Web 服务端筛选+加载更多
+  （代际/身份校验、暂停切换重置、+1 探测、500 上限、批量防重入）
+- **T3c 蜜罐指纹可配置化** ✅ 9327a10：FingerprintConfig 7 新字段；五协议接线；
+  RDP NLA type2 与证书 CN 同源（去 AISAFEGUARD 指纹）；docker/MCP 假输出统一
+  shell.hostname；**默认身份变化（有意）**：SMB 计算机名 prod-app-01→debian-11、
+  RDP 证书 CN aisafeguard-rdp→debian-11（可用显式配置恢复）
+- **T4c+T5c 指标与采样** ✅ ec511d6：/api/metrics 增 ai_rules_live_24h /
+  ai_applied_24h（cap 语义注释收紧）；AI 窗口 20→40；prompt 64KB 总量预算
+  （防 max_snippet_chars=2000 叠加超限）
+- **v0.9.4 发版与部署** ✅ 2026-12-05 00:00 UTC：tag → build/release 成功；
+  deploy.sh 8/8（快照 pre-20261205-000005、v0.9.4 active、verify-log
+  283217/283217、12 监听口）；上线实测：ai_rules_live_24h 30 / ai_applied_24h 51
+  （直观印证 cap 语义）、分页 API 正常（非法 status 400）、11/11 listener、
+  proposals_pending_high_critical 55、fp_marks_7d 0、磁盘 43%
+- **评审意见答复（补流程）**：通过 `POST /api/suggestions/{id}/status` 对全部
+  18 条 pending 落决策——10 条采纳后完成（附 commit）、1 条采纳待配置（notify
+  等 webhook）、7 条拒绝（附数据理由）；当前 suggestions：30 completed /
+  9 rejected / 1 adopted / 0 pending，下一轮自审不再显示 [待决策]
+
+## 第三批遗留（更新）
+
+- **AI 窗口 40 观察**：1-2 周后看漏采率/提案量/token 成本，再决定是否 60
+- **指纹 GUI 编辑器**：honeypot_tab 尚无 fingerprint 编辑块（settings 页只覆盖
+  listener/shell/credentials/canary），新增 11 字段编辑器留 backlog
+- **scan 5-14 有界实验**：若要做，用 8-10 阈值 + 开关，按 unique IP/600s 与
+  事件量评估，勿直接降到 5
+- **既有遗留继续**：notify webhook（阻塞）、intel 误报不解封/feed 下线残留、
+  config.toml 755、active_rule_exists 过期窗口、高危 pending 去重副作用、
+  SSH 凭据证据盲区、慢窗检测候选
