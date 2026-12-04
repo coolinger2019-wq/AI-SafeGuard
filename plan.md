@@ -459,3 +459,52 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   active_rule_exists 不过滤 expires_ts（<1 tick 竞态）；honey 分档需代码
 - **cap 观察**：保持 30；12-04 00:00 首次按新归档策略 sweep（只清 low/medium），
   观察 pending/回扫/fp 后再定是否 40-45
+
+# 2026-12-04 第三批（12-03/12-04 自审 + v0.9.4）
+
+> 自审来源：`suggestions/2026-12-03.md`（10:09）与 `2026-12-04.md`（10:10）。
+> 生产实测（12-04）：**12-04 00:00 归档策略按 T3b 生效**（warn：4 条 low/medium
+> 归档、2 条 high/critical 保留）；feodo 7d 重建（12-03 23:59，expires 12-10）；
+> engine 规则 3d TTL 生效（72h×29）；pending 238（medium 128 / low 53 / high 50 /
+> critical 5 / 其他）；24h applied 41、add 82 / remove 62；fp_feedback 仍 0。
+
+## 可行性评估（两份自审 9 条）
+
+| # | 意见 | 裁决 |
+|---|---|---|
+| 1 | ai.analyze_interval_secs 900→300（"AI 满载"）×2 | **拒绝**：ai_run=96/天 正是 900s 固定节拍（674/7≈96.3），不是饱和；提案量受去重/证据门约束，pending 已 238 超出人工消化；降间隔=3x token 成本换更多积压。高严重度即时分析属独立特性，另立项 |
+| 2 | max_per_day 30 与实际 applied=41/天矛盾 ×2 | **保持 30，补指标澄清**：cap 语义是"滚动 24h 内存活 origin=ai 规则数"（短 TTL 试封轮换允许日应用量 >30）；pending 增长主体是无证据/低严重度，提 cap 不清积压 |
+| 3 | detect.ttl_secs 3d→30d（移除率 85%） | **拒绝**：移除=TTL 到期（设计内），3d 覆盖 ~93% 观测重犯返回；30d 会让规则量 ~10x 且误封滞留 30 天。保持 3d，继续观察 |
+| 4 | notify.url 空（489 次封禁无外发）| **阻塞**：等用户给 webhook（#46 不变） |
+| 5 | dismissed 1075 零回填（"人工驳回"） | **已澄清并修复**：1075=历史超时归档（人工 0）；T3b 已让 high/critical 保留、未来人工驳回必填原因+误报闭环。无需再动 |
+| 6 | scan 阈值两层不一致（detect 5 / capture 15） | **先评估**：detect 层已覆盖 5-14 端口扫描；capture 层 enforce=false 仅观测，对齐可能产生重复信号。数据说话再定 |
+| 7 | 11 监听仅 4 类可配指纹 | **可做（P3）**：smb/rdp/docker/es/mcp 增可配置横幅/版本 + 统一 hostname 叙事 |
+| 8 | 提案/积压操作面（238 pending，UI 仅 100） | **可做（最高操作价值）**：API 分页/状态筛选（复用 list_proposals_before）+ Web 加载更多 |
+| 9 | 高严重度保留后的待人工队列 | **可做**：/api/metrics 补 `ai_rules_live_24h` 与 `ai_applied_24h`，让 cap 口径不再被误读 |
+
+## 任务与波次
+
+- **T1c 数据评估（VPS 只读）**：验证 1/2/3/6 的量化事实——ai_run 节拍与事件
+  到达率、cap 语义回放（first-offense 900s churn 占比）、3d vs 30d 规则稳态与
+  误封风险、5-14 端口扫描在 detect/capture 两层的命中分布、高危 pending 对
+  同 IP 新提案的去重抑制量 → 给 T4c 结论
+- **T2c 提案分页（code）**：`GET /api/proposals?status=&limit=&before=`（复用
+  list_proposals_before，校验 1..=500）；Web 提案列表加"加载更多"与状态筛选
+  联动；单测 + node --check
+- **T3c 指纹扩展（code）**：FingerprintConfig 增 smb/rdp/docker/es/mcp 横幅/版本
+  字段（给默认值），各监听器读取；`honeypot.shell.hostname` 与各监听叙事统一；
+  单测 + GUI 设置页可选（若改动过大留 backlog）
+- **T4c 指标澄清（code）**：/api/metrics 增 `ai_rules_live_24h`（cap 当前占用）
+  与 `ai_applied_24h`；文档/注释写明 cap 语义
+- **T5c 配置/运维（依 T1c）**：仅在有数据支撑时调整（scan 阈值对齐）；否则不动，
+  记录"保持"结论
+- **T6c v0.9.4 发版 + 部署**：版本/CHANGELOG/tag/CI release/deploy.sh + 全量验证
+- **T7c 收尾**：plan 记录 + 双推 + CI
+
+## 波次编排
+
+- Wave 1：T1c（VPS 只读）∥ T2c（code）
+- Wave 2：T3c（code）∥ T4c（code，不同文件域）
+- Wave 3：T5c（依 T1c；可能为 no-op）→ T6c 发版部署（顺序）
+- Wave 4：T7c 收尾
+- 每个任务后独立 code-reviewer；修复后提交；发版前最终门禁
