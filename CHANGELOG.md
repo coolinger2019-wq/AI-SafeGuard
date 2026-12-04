@@ -2,6 +2,43 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.9.5] - 2026-12-05
+
+> 自审答复批次的后端安全收口：情报误报抑制、feed 生命周期、规则过期语义、
+> GUI 提案分页与配置文件/备份权限。数据裁决：AI 间隔 900s、cap 30、TTL 3d、
+> capture 15 均保持（见 plan.md 答复记录）。
+
+### 新增
+
+- **情报封禁尊重误报抑制**：`apply_intel_source` 建规则前检查 IP 级
+  `active_fp`，被人工标记误报的来源不再被情报重新封禁（计数入摘要）
+- **情报 feed 生命周期**：成功拉取后按源清理已下线条目（临时表分批，失败不清库；
+  空/垃圾响应跳过并告警，库存保持）
+- **GUI 提案分页**：AI 页支持状态筛选（全部/pending/applied/dismissed/applying）
+  与「加载更多」（游标分页、+1 探针判定到底、500 上限、非 pending 只读）
+- **权限**：deploy.sh 备份快照 0700/0600 分层收紧；AppConfig 保存使用
+  `OpenOptions mode 0600`，新建配置目录 0700
+
+### 修复
+
+- **规则过期语义**：`active_rule_exists` 过滤 `expires_ts`，过期但尚未清扫的
+  规则不再被误判为"已有封禁"
+- **误报即时解封**：`mark_false_positive` 同时删除 origin=intel 规则（配合新
+  门槛不会重封）
+- **情报源健壮性**：非 IP 行过滤/去重/规范化；拒绝配置源命名保留字
+  `local_honeypot`；rules(remote_ip) 索引
+- **配置保存回归**：`--config` 裸相对文件名（空 parent）不再因 chmod 空路径失败
+
+### 升级注意
+
+- 新建配置默认 0600、配置目录 0700；**既有 0644 配置只在下一次保存时收紧**
+  （现网已手工 0600，无暴露）
+- 备份快照权限从下次部署起自动为 0700/0600；历史快照目录本身仍 755，但父目录
+  收紧后非 root 不可达
+- GUI 内部 API 清理：`EngineHandle::list_proposals` 移除，统一走
+  `list_proposals_page`（Console/Remote 已同步）
+- 主库文件权限不在本版自动修改（运维层手工收紧，见 plan.md）
+
 ## [0.9.4] - 2026-12-04
 
 > 自审 12-03/12-04 批次：提案操作面（分页）、蜜罐指纹反识别、AI 采样窗口与
