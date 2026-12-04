@@ -1,6 +1,231 @@
 use super::*;
 
+/// AI 提案每页条数：首页与「加载更多」单次请求量。
+/// 与 web 端 `PROP_PAGE`（crates/aisafeguard-app/src/web/index.html）一致。
+const AI_PROPOSALS_PAGE: usize = 100;
+/// 刷新/加载上限：轮询按已加载条数重拉，最多 500 条。
+/// 与 `api.rs::parse_proposals_query` 的 limit clamp 及 web `PROP_MAX` 一致
+/// （本轮不抽共享常量：GUI 仅在 gui feature 下编译）。
+const AI_PROPOSALS_MAX_LOADED: usize = 500;
+
+/// AI 提案状态筛选（T3d）。status 取值必须与 /api/proposals 的 allowlist
+/// 一致（`api.rs::parse_proposals_query`，web 端下拉同源），None = 全部。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum AiProposalFilter {
+    All,
+    #[default]
+    Pending,
+    Applied,
+    Dismissed,
+    Applying,
+}
+
+impl AiProposalFilter {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Pending,
+        Self::Applied,
+        Self::Dismissed,
+        Self::Applying,
+    ];
+
+    fn status(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Pending => Some("pending"),
+            Self::Applied => Some("applied"),
+            Self::Dismissed => Some("dismissed"),
+            Self::Applying => Some("applying"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => t("全部", "All"),
+            Self::Pending => t("待决 pending", "Pending"),
+            Self::Applied => t("已应用 applied", "Applied"),
+            Self::Dismissed => t("已驳回 dismissed", "Dismissed"),
+            Self::Applying => t("处理中 applying", "Applying"),
+        }
+    }
+}
+
+/// AI 提案分页窗口（T3d）。列表数据在 Cache::proposals，这里只放服务端查询
+/// 需要的状态。轮询刷新与「加载更多」都在 egui 线程同步执行，不存在并发
+/// 写入；切换筛选重置窗口，旧游标不会续到新列表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AiPaging {
+    filter: AiProposalFilter,
+    /// 当前筛选下已加载条数（下次轮询按此窗口重拉）
+    loaded: usize,
+    /// 最近一页是否取满（false = 已到末尾或 500 上限）
+    has_more: bool,
+}
+
+impl Default for AiPaging {
+    fn default() -> Self {
+        Self {
+            filter: AiProposalFilter::default(),
+            loaded: AI_PROPOSALS_PAGE,
+            has_more: true,
+        }
+    }
+}
+
+impl AiPaging {
+    /// 切换筛选：回到第一页窗口（调用方随后清空并重拉列表）。
+    fn select(&mut self, filter: AiProposalFilter) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        self.loaded = AI_PROPOSALS_PAGE;
+        self.has_more = true;
+    }
+
+    /// 刷新窗口：保留已加载条数，至少一页、最多 500。
+    fn refresh_limit(self) -> usize {
+        self.loaded
+            .clamp(AI_PROPOSALS_PAGE, AI_PROPOSALS_MAX_LOADED)
+    }
+
+    /// 刷新探针条数（与 web `refreshProp` 同语义）：多取 1 条判断 requested
+    /// 之外是否还有下一页；到 500 上限不再探测（API 也取不到第 501 条）。
+    fn refresh_probe_limit(self) -> usize {
+        let requested = self.refresh_limit();
+        if requested < AI_PROPOSALS_MAX_LOADED {
+            requested + 1
+        } else {
+            requested
+        }
+    }
+
+    /// 刷新完成：displayed 为渲染保留条数，has_more 由刷新探针显式传入。
+    /// 不能用「取满 requested」判断——恰好取满整页时会把到底误翻回还有更多，
+    /// 导致「加载更多」每轮抖动。
+    fn after_refresh(&mut self, displayed: usize, has_more: bool) {
+        self.loaded = displayed;
+        self.has_more = has_more && displayed < AI_PROPOSALS_MAX_LOADED;
+    }
+
+    /// 下一页渲染条数：一页，且不超过 500 上限。
+    fn next_page_limit(self) -> usize {
+        AI_PROPOSALS_PAGE.min(AI_PROPOSALS_MAX_LOADED.saturating_sub(self.loaded))
+    }
+
+    /// 下一页探针请求条数：比渲染页多取 1 条判断是否还有更多。
+    fn next_probe_limit(self) -> usize {
+        self.next_page_limit() + 1
+    }
+
+    /// 翻页完成：total 为追加去重后的列表总长，has_more 由 +1 探针显式传入。
+    fn after_page(&mut self, total: usize, has_more: bool) {
+        self.loaded = total;
+        self.has_more = has_more && total < AI_PROPOSALS_MAX_LOADED;
+    }
+}
+
+/// 探针结论：requested 之外还取到了第 requested+1 条 = 还有下一页。
+/// 500 上限处不探测（requested 不会再增长）。
+fn probe_has_more(requested: usize, fetched: usize) -> bool {
+    requested < AI_PROPOSALS_MAX_LOADED && fetched > requested
+}
+
+/// 追加一页并按 id 去重（游标严格下降时正常无交叠；轮询重拉与翻页
+/// 交错时防重复行）。返回实际追加条数。
+fn append_unique(existing: &mut Vec<ProposalRow>, page: Vec<ProposalRow>) -> usize {
+    let before = existing.len();
+    for row in page {
+        if !existing.iter().any(|p| p.id == row.id) {
+            existing.push(row);
+        }
+    }
+    existing.len() - before
+}
+
+fn proposal_status_color(status: &str) -> Color32 {
+    match status {
+        "pending" => warn(),
+        "applied" => ok(),
+        "dismissed" => text_dim(),
+        "applying" => accent(),
+        _ => text_dim(),
+    }
+}
+
 impl AisafeApp {
+    /// 拉取当前筛选的已加载范围（首页/轮询共用）。刷新探针多取 1 条判断是否
+    /// 还有下一页，渲染只保留前 requested 条。
+    fn fetch_ai_proposals(&mut self) -> anyhow::Result<()> {
+        let requested = self.ai_paging.refresh_limit();
+        let mut rows = self.eng.list_proposals_page(
+            self.ai_paging.filter.status(),
+            None,
+            self.ai_paging.refresh_probe_limit() as u32,
+        )?;
+        let has_more = probe_has_more(requested, rows.len());
+        rows.truncate(requested);
+        self.ai_paging.after_refresh(rows.len(), has_more);
+        self.cache.proposals = rows;
+        Ok(())
+    }
+
+    /// 轮询刷新（T3d）：不清空用户翻过的页；失败保留上一次成功列表
+    /// （避免网络抖动把列表闪空）。
+    pub(super) fn refresh_ai_proposals(&mut self) {
+        self.fetch_ai_proposals().ok();
+    }
+
+    /// 切换筛选：清空当前列表并从第一页重拉；失败明确提示，不静默显示空态。
+    fn reload_ai_proposals(&mut self) {
+        self.cache.proposals.clear();
+        if let Err(e) = self.fetch_ai_proposals() {
+            self.ai_paging.after_refresh(0, false);
+            self.set_toast(format!(
+                "{}{}",
+                t("加载建议失败: ", "Failed to load proposals: "),
+                e
+            ));
+        }
+    }
+
+    /// 加载下一页（T3d）：以当前列表最后一条 id 为 before，追加并按 id 去重。
+    /// 同样用 +1 探针判断是否还有下一页（与 web `PROP_PAGE + 1` 一致）。
+    fn load_more_ai_proposals(&mut self) {
+        if !self.ai_paging.has_more {
+            return;
+        }
+        let requested = self.ai_paging.next_page_limit();
+        if requested == 0 {
+            return;
+        }
+        let before = self.cache.proposals.last().map(|p| p.id);
+        match self.eng.list_proposals_page(
+            self.ai_paging.filter.status(),
+            before,
+            self.ai_paging.next_probe_limit() as u32,
+        ) {
+            Ok(mut rows) => {
+                let page_non_empty = !rows.is_empty();
+                let has_more = probe_has_more(requested, rows.len());
+                rows.truncate(requested);
+                let appended = append_unique(&mut self.cache.proposals, rows);
+                let total = self.cache.proposals.len();
+                self.ai_paging.after_page(total, has_more);
+                // 游标严格小于 before，理论上取不到重复行；若服务端异常返回
+                // 重复页，停掉续页避免按钮空转。
+                if page_non_empty && appended == 0 {
+                    self.ai_paging.has_more = false;
+                }
+            }
+            Err(e) => self.set_toast(format!(
+                "{}{}",
+                t("加载更多失败: ", "Load more failed: "),
+                e
+            )),
+        }
+    }
+
     pub(crate) fn ai_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
             RichText::new(t("AI 助手", "AI Assistant"))
@@ -193,31 +418,53 @@ impl AisafeApp {
         });
 
         ui.add_space(space::L);
-        let pending: Vec<_> = self
-            .cache
-            .proposals
-            .iter()
-            .filter(|p| p.status == "pending")
-            .cloned()
-            .collect();
         section(
             ui,
             format!(
-                "{} {})",
-                t("待处理建议（", "Pending Proposals ("),
-                pending.len()
+                "{}（{}）",
+                t("AI 建议", "AI Proposals"),
+                self.cache.proposals.len()
             ),
         );
-        if pending.is_empty() {
+        // 状态筛选（T3d）：切换后重置游标并从第一页重拉
+        ui.horizontal(|ui| {
             ui.label(
-                RichText::new(
-                    t("暂无待处理建议。蜜罐捕获到攻击行为后，点击「立即分析」生成封禁建议。", "No pending proposals. Once honeypots capture attacks, click 'Analyze Now' to generate proposals."),
-                )
+                RichText::new(t("状态筛选", "Status"))
+                    .size(type_scale::CAPTION)
+                    .color(text_dim()),
+            );
+            let mut selected = self.ai_paging.filter;
+            egui::ComboBox::from_id_salt("ai-proposal-filter")
+                .selected_text(selected.label())
+                .show_ui(ui, |ui| {
+                    for filter in AiProposalFilter::ALL {
+                        ui.selectable_value(&mut selected, filter, filter.label());
+                    }
+                });
+            if selected != self.ai_paging.filter {
+                self.ai_paging.select(selected);
+                self.reload_ai_proposals();
+            }
+        });
+        let proposals = self.cache.proposals.clone();
+        if proposals.is_empty() {
+            ui.label(
+                RichText::new(if self.ai_paging.filter == AiProposalFilter::Pending {
+                    t(
+                        "暂无待处理建议。蜜罐捕获到攻击行为后，点击「立即分析」生成封禁建议。",
+                        "No pending proposals. Once honeypots capture attacks, click 'Analyze Now' to generate proposals.",
+                    )
+                } else {
+                    t(
+                        "当前筛选下暂无建议。",
+                        "No proposals for the current filter.",
+                    )
+                })
                 .color(text_dim())
                 .size(type_scale::BODY),
             );
         }
-        for p in &pending {
+        for p in &proposals {
             Frame::new()
                 .fill(bg_card())
                 .corner_radius(CornerRadius::same(8))
@@ -226,6 +473,7 @@ impl AisafeApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         chip(ui, &p.severity, severity_color(&p.severity));
+                        chip(ui, &p.status, proposal_status_color(&p.status));
                         let title = if p.action == "credential_spray" {
                             format!(
                                 "{}{}",
@@ -243,6 +491,10 @@ impl AisafeApp {
                         };
                         ui.label(RichText::new(title).size(type_scale::BODY).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // 仅待决建议提供人工操作；已应用/已驳回/处理中只读展示
+                            if p.status != "pending" {
+                                return;
+                            }
                             let pid = p.id;
                             if p.action == "credential_spray" {
                                 // H310：观察类建议——确认战役（人工确认，不封禁）
@@ -359,6 +611,45 @@ impl AisafeApp {
                     );
                 });
             ui.add_space(space::S);
+        }
+
+        // 分页状态（T3d）：已加载条数 + 加载更多 / 没有更多；空列表不显示
+        let loaded = proposals.len();
+        if !proposals.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} {}",
+                        t("已加载", "Loaded"),
+                        loaded,
+                        t("条", "rows")
+                    ))
+                    .size(type_scale::CAPTION)
+                    .color(text_dim()),
+                );
+                if self.ai_paging.has_more {
+                    if ui.button(t("加载更多", "Load More")).clicked() {
+                        self.load_more_ai_proposals();
+                    }
+                } else if loaded >= AI_PROPOSALS_MAX_LOADED {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} {}",
+                            t("已达上限", "Limit reached:"),
+                            AI_PROPOSALS_MAX_LOADED,
+                            t("条", "rows")
+                        ))
+                        .size(type_scale::CAPTION)
+                        .color(text_dim()),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(t("没有更多", "No more"))
+                            .size(type_scale::CAPTION)
+                            .color(text_dim()),
+                    );
+                }
+            });
         }
 
         ui.add_space(space::M);
@@ -626,5 +917,198 @@ impl AisafeApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: i64, status: &str) -> ProposalRow {
+        ProposalRow {
+            id,
+            created_ts: 0,
+            model: "test".into(),
+            severity: "high".into(),
+            action: "block".into(),
+            direction: "in".into(),
+            protocol: "tcp".into(),
+            remote_ip: "203.0.113.1".into(),
+            local_port: None,
+            reason: "r".into(),
+            status: status.into(),
+            applied_rule_id: None,
+            analysis: String::new(),
+            ttl_secs: None,
+            rule_name: String::new(),
+            tune_param: String::new(),
+            tune_value: String::new(),
+        }
+    }
+
+    fn ids(rows: &[ProposalRow]) -> Vec<i64> {
+        rows.iter().map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn filter_values_match_api_allowlist() {
+        // 默认保持既有「待处理建议」语义；其余取值与 API allowlist 逐字一致
+        assert_eq!(AiProposalFilter::default(), AiProposalFilter::Pending);
+        assert_eq!(AiProposalFilter::All.status(), None);
+        for (filter, status) in [
+            (AiProposalFilter::Pending, "pending"),
+            (AiProposalFilter::Applied, "applied"),
+            (AiProposalFilter::Dismissed, "dismissed"),
+            (AiProposalFilter::Applying, "applying"),
+        ] {
+            assert_eq!(filter.status(), Some(status));
+        }
+        let statuses: Vec<_> = AiProposalFilter::ALL.iter().map(|f| f.status()).collect();
+        assert_eq!(statuses.len(), 5, "全部 + 四个状态");
+        assert_eq!(
+            statuses.iter().filter(|s| s.is_none()).count(),
+            1,
+            "「全部」只出现一次"
+        );
+        let mut concrete: Vec<_> = statuses.into_iter().flatten().collect();
+        concrete.sort_unstable();
+        assert_eq!(concrete, ["applied", "applying", "dismissed", "pending"]);
+    }
+
+    #[test]
+    fn select_filter_resets_window() {
+        let mut paging = AiPaging::default();
+        paging.after_refresh(100, true);
+        paging.loaded = 300;
+        paging.has_more = false;
+
+        paging.select(AiProposalFilter::Applied);
+        assert_eq!(paging.filter, AiProposalFilter::Applied);
+        assert_eq!(paging.loaded, AI_PROPOSALS_PAGE);
+        assert!(paging.has_more, "切换筛选必须回到可续页状态");
+
+        // 同值不重置（ComboBox 每帧都会比较一次选中值）
+        paging.after_page(200, true);
+        paging.select(AiProposalFilter::Applied);
+        assert_eq!(paging.loaded, 200);
+    }
+
+    #[test]
+    fn refresh_window_clamps_to_page_range() {
+        let paging = AiPaging {
+            loaded: 0,
+            ..AiPaging::default()
+        };
+        assert_eq!(paging.refresh_limit(), AI_PROPOSALS_PAGE);
+        let paging = AiPaging {
+            loaded: 241,
+            ..AiPaging::default()
+        };
+        assert_eq!(paging.refresh_limit(), 241);
+        let paging = AiPaging {
+            loaded: 900,
+            ..AiPaging::default()
+        };
+        assert_eq!(paging.refresh_limit(), AI_PROPOSALS_MAX_LOADED);
+    }
+
+    #[test]
+    fn refresh_probe_keeps_no_more_at_exact_end() {
+        // 加载到底（241 条）后轮询请求 241+1=242：恰好只取回 241 条，
+        // 必须仍判定没有更多，否则「加载更多」每 2 秒抖动（审查 P2）。
+        let paging = AiPaging {
+            loaded: 241,
+            has_more: false,
+            ..AiPaging::default()
+        };
+        assert_eq!(paging.refresh_limit(), 241);
+        assert_eq!(paging.refresh_probe_limit(), 242);
+        assert!(!probe_has_more(241, 241), "探针未取到第 242 条 = 到底");
+        assert!(probe_has_more(241, 242), "探针取到第 242 条 = 还有更多");
+
+        let mut paging = paging;
+        paging.after_refresh(241, false);
+        assert!(!paging.has_more);
+        assert_eq!(paging.loaded, 241);
+
+        // 500 上限处不再探测（API clamp 也取不到第 501 条）
+        let paging = AiPaging {
+            loaded: 500,
+            ..AiPaging::default()
+        };
+        assert_eq!(paging.refresh_probe_limit(), 500);
+        assert!(!probe_has_more(500, 500));
+    }
+
+    #[test]
+    fn append_page_dedupes_by_id() {
+        let mut list = vec![row(5, "pending"), row(4, "pending")];
+        let appended = append_unique(
+            &mut list,
+            vec![row(4, "pending"), row(3, "pending"), row(2, "pending")],
+        );
+        assert_eq!(appended, 2, "同 id 行不重复追加");
+        assert_eq!(ids(&list), [5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn load_more_stops_on_short_page_or_cap() {
+        let mut paging = AiPaging::default();
+        paging.after_refresh(100, true);
+        assert!(paging.has_more, "首页探针取到第 101 条 → 还有下一页");
+        assert_eq!(paging.next_page_limit(), AI_PROPOSALS_PAGE);
+        assert_eq!(paging.next_probe_limit(), AI_PROPOSALS_PAGE + 1);
+
+        // 短页 = 到底
+        paging.after_page(141, false);
+        assert!(!paging.has_more);
+        assert_eq!(paging.loaded, 141);
+
+        // 未到上限且探针取到第 101 条 → 继续
+        let mut paging = AiPaging::default();
+        paging.after_page(200, true);
+        assert!(paging.has_more);
+        assert_eq!(paging.next_page_limit(), 100);
+
+        // 剩余额度不足一页：请求收缩到上限
+        paging.loaded = 450;
+        assert_eq!(paging.next_page_limit(), 50);
+        paging.after_page(AI_PROPOSALS_MAX_LOADED, true);
+        assert!(!paging.has_more, "到 500 上限后停止续页");
+    }
+
+    #[test]
+    fn cursor_simulation_pages_through_all_rows_once() {
+        // 模拟服务端 id 降序 + before 游标 + 101 探针：241 条 = 100 + 100 + 41
+        let all: Vec<i64> = (1..=241).rev().collect();
+        let mut list: Vec<ProposalRow> = Vec::new();
+        let mut paging = AiPaging::default();
+        assert!(probe_has_more(100, 101));
+        paging.after_refresh(100, true);
+        list.extend(all[..100].iter().map(|&id| row(id, "pending")));
+
+        let mut rounds = 0;
+        while paging.has_more {
+            rounds += 1;
+            assert!(rounds <= 10, "游标未推进会导致循环不终止");
+            let before = list.last().expect("列表非空").id;
+            let limit = paging.next_page_limit();
+            let page: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|&id| id < before)
+                .take(paging.next_probe_limit())
+                .map(|id| row(id, "pending"))
+                .collect();
+            let has_more = probe_has_more(limit, page.len());
+            let mut page = page;
+            page.truncate(limit);
+            let page_len = page.len();
+            let appended = append_unique(&mut list, page);
+            assert_eq!(appended, page_len, "游标严格下降且只追加渲染页");
+            paging.after_page(list.len(), has_more);
+        }
+        assert_eq!(rounds, 2);
+        assert_eq!(ids(&list), all);
     }
 }

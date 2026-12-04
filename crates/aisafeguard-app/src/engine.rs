@@ -919,10 +919,6 @@ impl EngineHandle {
         Ok(out)
     }
 
-    pub fn list_proposals(&self, status: Option<&str>, limit: u32) -> Result<Vec<ProposalRow>> {
-        self.store.list_proposals(status, limit)
-    }
-
     /// 提案分页查询（T2c）：按 id 降序游标翻页，before=None 为第一页。
     /// 直接复用 store 的游标实现（T6），API/Web 人工 triage 用。
     pub fn list_proposals_page(
@@ -1430,8 +1426,9 @@ impl EngineHandle {
         Ok(updated)
     }
 
-    /// 误报反馈：记录（30 天抑制期）+ 解除该来源的全部自动封禁（engine/ai 来源，
-    /// 人工手动添加的规则不动）+ 收弃该来源的 pending 建议。全程留痕。
+    /// 误报反馈：记录（30 天抑制期）+ 解除该来源的全部自动封禁（engine/ai/intel
+    /// 来源，人工手动添加的规则不动）+ 收弃该来源的 pending 建议。全程留痕。
+    /// intel 必须在内：否则情报下一轮会按 feed 清单把规则重新封上，误报永远不生效。
     pub fn mark_false_positive(
         &self,
         ip_str: &str,
@@ -1449,7 +1446,7 @@ impl EngineHandle {
         let dismissed = self.store.dismiss_pending_proposals_for_ip(&src, &note)?;
         let mut removed = 0usize;
         for r in self.store.list_rules()? {
-            let auto = matches!(r.origin.as_str(), "engine" | "ai");
+            let auto = matches!(r.origin.as_str(), "engine" | "ai" | "intel");
             if auto && r.enabled && r.remote_ip == src && self.remove_rule(r.id).is_ok() {
                 removed += 1;
             }
@@ -1886,7 +1883,11 @@ fn handle_detection(
         tag: "检测器".into(),
     };
     // 同源去重（审计 run-1 A）：已有未到期同类封禁就不再叠加重复规则
-    if sink.store.active_rule_exists(&src, None).unwrap_or(true) {
+    if sink
+        .store
+        .active_rule_exists(&src, None, now_ts())
+        .unwrap_or(true)
+    {
         return;
     }
     match apply_block(
@@ -3265,7 +3266,7 @@ async fn run_analysis(eng: &Arc<EngineHandle>) {
                         .unwrap_or(true)
                         || eng
                             .store
-                            .active_rule_exists(&p.remote_ip, p.local_port)
+                            .active_rule_exists(&p.remote_ip, p.local_port, now_ts())
                             .unwrap_or(true)
                     {
                         dedup_skipped += 1;
@@ -3468,7 +3469,7 @@ fn auto_apply_policy_ok(
     // 覆盖回扫路径（存量 pending 在目标已被封后不再重复建规则）
     if eng
         .store
-        .active_rule_exists(remote_ip, local_port)
+        .active_rule_exists(remote_ip, local_port, now_ts())
         .unwrap_or(true)
     {
         return false;
@@ -3660,9 +3661,14 @@ impl Console for EmbeddedConsole {
         self.0.list_rules_explain().map_err(anyhow::Error::msg)
     }
 
-    fn list_proposals(&self, status: Option<&str>, limit: u32) -> anyhow::Result<Vec<ProposalRow>> {
+    fn list_proposals_page(
+        &self,
+        status: Option<&str>,
+        before: Option<i64>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<ProposalRow>> {
         self.0
-            .list_proposals(status, limit)
+            .list_proposals_page(status, before, limit)
             .map_err(anyhow::Error::msg)
     }
 
@@ -3853,11 +3859,19 @@ pub fn spawn_intel_task(eng: &Arc<EngineHandle>) {
     });
 }
 
+/// 情报刷新：逐源拉取 → IP 规范化 → 入库/封禁 → 下线清理。
+/// 已知（评审 P3-b，不修）：无并发互斥——API 手动刷新与定时任务可重叠；两边
+/// 都是幂等 upsert/按 source 清理，重叠只多一轮查询，结果收敛。
+/// 已知（评审 P3-d，接受）：同 value 被多个源收录时 intel 行只记最后写入的
+/// source；先处理的源 prune 可能删掉该行、后处理的源再补回。若后处理的源本轮
+/// 拉取失败，该 value 会缺口一轮，下轮成功即恢复。
 pub async fn run_intel_refresh(
     eng: &Arc<EngineHandle>,
     cfg: &aisafeguard_core::config::IntelConfig,
 ) {
     let now = now_ts();
+    // 误报门槛与自动应用共用同一抑制期配置（[ai].fp_suppress_secs）
+    let fp_suppress_secs = eng.config().ai.fp_suppress_secs as i64;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
@@ -3866,7 +3880,10 @@ pub async fn run_intel_refresh(
     // 1) 逐源拉取（F710 多源分级）：单源失败只跳过该源，不拖垮其余源
     let mut total_added = 0usize;
     let mut total_blocked = 0usize;
+    let mut total_fp_skipped = 0usize;
+    let mut total_pruned = 0usize;
     let mut failures = 0usize;
+    let mut skipped_empty = 0usize; // 200 但空/垃圾响应（过滤后零有效 IP）
     let mut dropped = 0usize; // 网段（F770 决策依据）+ 超上限截断
     for source in &cfg.sources {
         if !source.valid() {
@@ -3912,17 +3929,46 @@ pub async fn run_intel_refresh(
                 }),
         };
         match fetched {
-            Ok(ips) => {
-                let (added, blocked) = apply_intel_source(
+            Ok(raw) => {
+                let (ips, invalid) = normalize_intel_ips(raw);
+                if invalid > 0 {
+                    tracing::warn!("情报源 {} 过滤 {} 条非法 IP", source.name, invalid);
+                }
+                if ips.is_empty() {
+                    // 200 + 空/垃圾响应不等于「feed 下线」：视为拉取失败，
+                    // 库存保持原状态，绝不拿空清单清库
+                    failures += 1;
+                    skipped_empty += 1;
+                    tracing::warn!(
+                        "情报源 {} 拉取成功但过滤后无有效 IP（空/垃圾响应）：跳过本轮 apply+prune，库存保持原状态",
+                        source.name
+                    );
+                    continue;
+                }
+                let (added, blocked, fp_skipped) = apply_intel_source(
                     &eng.store,
                     eng.firewall.as_ref(),
                     &eng.bus,
                     source,
-                    ips,
+                    &ips,
                     now,
+                    fp_suppress_secs,
                 );
+                // feed 下线清理只在成功拉取后执行（失败走 Err/空响应分支，绝不清库）
+                let pruned = match eng.store.prune_intel_source(&source.name, &ips) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        tracing::warn!(
+                            "情报源 {} 下线清理失败（库存保持原状态，摘要 pruned:0）: {e}",
+                            source.name
+                        );
+                        0
+                    }
+                };
                 total_added += added;
                 total_blocked += blocked;
+                total_fp_skipped += fp_skipped;
+                total_pruned += pruned;
             }
             Err(e) => {
                 failures += 1;
@@ -3934,7 +3980,9 @@ pub async fn run_intel_refresh(
         }
     }
 
-    // 2) 本地蜜罐源（最近 7 天命中过的来源，仅标注，永不自动封禁）
+    // 2) 本地蜜罐源：最近 2000 条蜜罐事件对应的来源 IP 集合（仅标注，永不自动
+    //    封禁）。注意：prune 会把 local_honeypot 的 intel 库存钉到这个集合——
+    //    不在最近 2000 条事件里的旧 IP 每轮都会被清掉。
     let local = aisafeguard_core::config::IntelSource {
         name: "local_honeypot".into(),
         url: String::new(),
@@ -3945,26 +3993,39 @@ pub async fn run_intel_refresh(
         format: "feodo".into(),
         max_entries: 2000,
     };
-    let mut seen = std::collections::HashSet::new();
-    let hits: Vec<String> = eng
-        .store
-        .recent_honeypot_hits(2000)
+    let recent_hits = eng.store.recent_honeypot_hits(2000);
+    // 查询失败视为「本轮拉取失败」：不得拿空清单清本地源库存
+    let local_hits_ok = recent_hits.is_ok();
+    let raw_hits: Vec<String> = recent_hits
         .unwrap_or_default()
         .into_iter()
-        .filter(|h| {
-            !h.remote_ip.is_empty() && h.remote_ip != "unknown" && seen.insert(h.remote_ip.clone())
-        })
+        .filter(|h| !h.remote_ip.is_empty() && h.remote_ip != "unknown")
         .map(|h| h.remote_ip)
         .collect();
-    let (added_local, _) = apply_intel_source(
+    let (hits, invalid_hits) = normalize_intel_ips(raw_hits);
+    if invalid_hits > 0 {
+        tracing::warn!("本地蜜罐源过滤 {invalid_hits} 条非法 IP");
+    }
+    let (added_local, _, _) = apply_intel_source(
         &eng.store,
         eng.firewall.as_ref(),
         &eng.bus,
         &local,
-        hits,
+        &hits,
         now,
+        fp_suppress_secs,
     );
     total_added += added_local;
+    // 本地蜜罐源同样按本轮清单清理下线条目（仅查询成功时）
+    if local_hits_ok {
+        total_pruned += match eng.store.prune_intel_source(&local.name, &hits) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("本地蜜罐源下线清理失败（库存保持原状态）: {e}");
+                0
+            }
+        };
+    }
 
     let _ = eng.store.prune_intel(now);
     let active = eng.store.intel_count(now).unwrap_or(0);
@@ -3973,17 +4034,43 @@ pub async fn run_intel_refresh(
         &serde_json::json!({
             "ts": now, "ok": failures == 0, "added": total_added as i64,
             "active": active as i64, "blocked": total_blocked as i64,
-            "dropped": dropped as i64,
+            "fp_skipped": total_fp_skipped as i64, "pruned": total_pruned as i64,
+            "skipped_empty": skipped_empty as i64, "dropped": dropped as i64,
         })
         .to_string(),
     );
-    eng.bus.publish(SecurityEvent::engine(
-        "info",
-        format!(
-            "威胁情报更新：入库 {total_added} 条（{} 个源，失败 {failures}），在库 {active}，自动封禁 {total_blocked}，丢弃 {dropped}（网段/截断）",
-            cfg.sources.len()
-        ),
-    ));
+    let mut summary = format!(
+        "威胁情报更新：入库 {total_added} 条（{} 个源，失败 {failures}），在库 {active}，自动封禁 {total_blocked}，误报抑制跳过 {total_fp_skipped}，下线清理 {total_pruned}，丢弃 {dropped}（网段/截断）",
+        cfg.sources.len()
+    );
+    if skipped_empty > 0 {
+        summary.push_str(&format!(
+            "；空/垃圾响应跳过 {skipped_empty} 个源（库存保持）"
+        ));
+    }
+    eng.bus.publish(SecurityEvent::engine("info", summary));
+}
+
+/// 情报 IP 规范化（评审 P2-1）：过滤非法值、去重、统一为规范文本（IPv6 压缩
+/// 形式一致）。空/垃圾响应因此可被识别（过滤后为空 → 调用方跳过 apply+prune）；
+/// 同一地址多写法也不再重复入库/重复计数（评审 P3-a/P3-i）。
+/// 返回（规范 IP 列表, 过滤掉的非法条数）。
+fn normalize_intel_ips(raw: impl IntoIterator<Item = String>) -> (Vec<String>, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut invalid = 0usize;
+    let mut out = Vec::new();
+    for value in raw {
+        match value.trim().parse::<IpAddr>() {
+            Ok(ip) => {
+                let canonical = ip.to_string();
+                if seen.insert(canonical.clone()) {
+                    out.push(canonical);
+                }
+            }
+            Err(_) => invalid += 1,
+        }
+    }
+    (out, invalid)
 }
 
 /// F720：CrowdSec key 双通道——环境变量 `AISAFEGUARD_CROWDSEC_KEY` 最高优先
@@ -3999,15 +4086,18 @@ fn crowdsec_key() -> Option<String> {
 
 /// F710 单源入库 + 自动封禁。门控 = 源级 auto_block && confidence=="high"
 /// 双条件（许可与信任缺一不可）；内网保护/已封跳过不变。
+/// 误报门槛：人工标记过误报的 IP 只入库、不建规则（upsert 照常执行，库存保留）。
+/// 返回 (入库数, 封禁数, 误报抑制跳过数)。
 /// 拆成自由函数便于单测（MockFirewall + 临时库，无需网络）。
 pub(crate) fn apply_intel_source(
     store: &Store,
     firewall: &dyn Firewall,
     bus: &EventBus,
     source: &aisafeguard_core::config::IntelSource,
-    ips: Vec<String>,
+    ips: &[String],
     now: i64,
-) -> (usize, usize) {
+    fp_suppress_secs: i64,
+) -> (usize, usize, usize) {
     let upserts: Vec<(String, String, String, String, i64, i64, bool)> = ips
         .iter()
         .map(|ip| {
@@ -4025,19 +4115,25 @@ pub(crate) fn apply_intel_source(
     let added = store.upsert_intel(&upserts).unwrap_or(0);
 
     let mut blocked = 0usize;
+    let mut fp_skipped = 0usize;
     if source.auto_block && source.confidence == "high" {
-        let existing: std::collections::HashSet<String> = store
-            .list_rules()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| r.remote_ip.parse::<IpAddr>().is_ok())
-            .map(|r| r.remote_ip)
-            .collect();
-        for value in &ips {
+        for value in ips {
             let Ok(ip) = value.parse::<IpAddr>() else {
                 continue;
             };
-            if aisafeguard_core::is_protected_ip(ip) || existing.contains(value) {
+            if aisafeguard_core::is_protected_ip(ip) {
+                continue;
+            }
+            // 误报门槛：人工标记过误报的来源不因情报重新封禁（情报库存量保留）
+            if store
+                .active_fp(value, now, fp_suppress_secs, None)
+                .unwrap_or(false)
+            {
+                fp_skipped += 1;
+                continue;
+            }
+            // 已封去重走 active_rule_exists：过期未清扫的规则不算生效
+            if store.active_rule_exists(value, None, now).unwrap_or(true) {
                 continue;
             }
             let spec = BlockSpec {
@@ -4066,7 +4162,7 @@ pub(crate) fn apply_intel_source(
             }
         }
     }
-    (added, blocked)
+    (added, blocked, fp_skipped)
 }
 
 /// ai_running 复位守卫（F795）：触发分析的任务 panic 时随栈展开复位标志，
@@ -4854,36 +4950,140 @@ mod tests {
             format: "feodo".into(),
             max_entries: 1000,
         };
-        let (added1, blocked1) = apply_intel_source(
+        let (added1, blocked1, fp_skipped1) = apply_intel_source(
             &f.store,
             &f.fw,
             &f.bus,
             &priv_src,
-            vec!["203.0.113.7".into(), "192.168.1.50".into()],
+            &["203.0.113.7".into(), "192.168.1.50".into()],
             now,
+            0,
         );
         assert_eq!(added1, 2, "内网条目照常入库（情报标注面）");
         assert_eq!(blocked1, 1, "内网地址永不自动封");
-        let (added2, blocked2) = apply_intel_source(
+        assert_eq!(fp_skipped1, 0, "无误报标记不跳过");
+        let (added2, blocked2, fp_skipped2) = apply_intel_source(
             &f.store,
             &f.fw,
             &f.bus,
             &pub_src,
-            vec!["203.0.113.8".into()],
+            &["203.0.113.8".into()],
             now,
+            0,
         );
         assert_eq!(added2, 1, "非特权源条目照常入库");
         assert_eq!(blocked2, 0, "非特权源永不自动封禁");
-        let (_, blocked3) = apply_intel_source(
+        assert_eq!(fp_skipped2, 0, "非特权源不查误报门槛");
+        let (_, blocked3, fp_skipped3) = apply_intel_source(
             &f.store,
             &f.fw,
             &f.bus,
             &priv_src,
-            vec!["203.0.113.7".into()],
+            &["203.0.113.7".into()],
             now,
+            0,
         );
         assert_eq!(blocked3, 0, "已封跳过");
+        assert_eq!(fp_skipped3, 0, "已封不等于误报跳过");
         assert_eq!(f.fw.added.lock().expect("mock 锁中毒").len(), 1);
+    }
+
+    /// 情报自动封禁必须尊重误报门槛：人工标记过误报的 IP 只入库不建规则，
+    /// 未标记的同批照常封禁（upsert 仍执行，情报库存量保留）。
+    #[test]
+    fn intel_source_respects_fp_suppression() {
+        let f = Fixture::new("intel-fp");
+        let now = now_ts();
+        let src = aisafeguard_core::config::IntelSource {
+            name: "feodo_c2".into(),
+            url: "https://x".into(),
+            confidence: "high".into(),
+            kind: "c2".into(),
+            auto_block: true,
+            ttl_secs: 86_400,
+            format: "feodo".into(),
+            max_entries: 1000,
+        };
+        f.store
+            .insert_fp_feedback("203.0.113.7", now, "误报", None)
+            .unwrap();
+        let (added, blocked, fp_skipped) = apply_intel_source(
+            &f.store,
+            &f.fw,
+            &f.bus,
+            &src,
+            &["203.0.113.7".into(), "203.0.113.8".into()],
+            now,
+            14 * 86_400,
+        );
+        assert_eq!(added, 2, "误报条目的情报入库不受影响");
+        assert_eq!(blocked, 1, "只有未标记的 IP 建规则");
+        assert_eq!(fp_skipped, 1, "误报命中计数");
+        let rules = f.store.list_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].remote_ip, "203.0.113.8");
+        // 抑制期外恢复封禁资格：同一 IP 换 now 超出抑制窗口
+        let later = now + 15 * 86_400;
+        let (_, blocked_later, fp_skipped_later) = apply_intel_source(
+            &f.store,
+            &f.fw,
+            &f.bus,
+            &src,
+            &["203.0.113.7".into()],
+            later,
+            14 * 86_400,
+        );
+        assert_eq!(blocked_later, 1, "抑制期过后照常封禁");
+        assert_eq!(fp_skipped_later, 0);
+    }
+
+    /// IP 级误报门槛只认 IP 级记录：端口级 FP（local_port=Some）不得抑制
+    /// 情报的全 IP 封禁——active_fp(..., None) 的 IP 级语义锁定。
+    #[test]
+    fn intel_fp_gate_ignores_port_level_suppression() {
+        let f = Fixture::new("intel-fp-port");
+        let now = now_ts();
+        let src = aisafeguard_core::config::IntelSource {
+            name: "feodo_c2".into(),
+            url: "https://x".into(),
+            confidence: "high".into(),
+            kind: "c2".into(),
+            auto_block: true,
+            ttl_secs: 86_400,
+            format: "feodo".into(),
+            max_entries: 1000,
+        };
+        // 端口级误报：仅抑制该端口的处置，不覆盖 IP 级情报封禁
+        f.store
+            .insert_fp_feedback("203.0.113.7", now, "端口误报", Some(8081))
+            .unwrap();
+        let (_, blocked, fp_skipped) = apply_intel_source(
+            &f.store,
+            &f.fw,
+            &f.bus,
+            &src,
+            &["203.0.113.7".into()],
+            now,
+            14 * 86_400,
+        );
+        assert_eq!(blocked, 1, "端口级误报不抑制 IP 级情报封禁");
+        assert_eq!(fp_skipped, 0);
+    }
+
+    /// P2-1：情报 IP 规范化——非法值过滤、重复去重、IPv6 统一规范写法。
+    #[test]
+    fn normalize_intel_ips_filters_dedupes_and_canonicalizes() {
+        let raw = vec![
+            "203.0.113.7".to_string(),
+            " 203.0.113.7 ".to_string(),
+            "2001:0db8:0:0:0:0:0:1".to_string(),
+            "2001:db8::1".to_string(),
+            "not-an-ip".to_string(),
+            String::new(),
+        ];
+        let (ips, invalid) = normalize_intel_ips(raw);
+        assert_eq!(ips, vec!["203.0.113.7", "2001:db8::1"]);
+        assert_eq!(invalid, 2, "垃圾行与空行计入非法");
     }
 
     #[test]
@@ -5833,6 +6033,35 @@ mod tests {
             assert!(
                 !eng.store.fp_history_exists("203.0.113.78").unwrap(),
                 "fp=false 不得写 fp_feedback"
+            );
+
+            // P3-c：intel 来源的自动规则在标误报后必须立即解封（否则情报
+            // 下一轮按 feed 清单重新封上，误报抑制永远不生效）
+            let intel_fp_ip = "203.0.113.91";
+            eng.store
+                .insert_rule(
+                    "aisafeguard-blk-intel-fp",
+                    "in",
+                    "any",
+                    intel_fp_ip,
+                    None,
+                    "intel",
+                    "情报自动封禁",
+                    "情报",
+                    Some(now_ts() + 600),
+                )
+                .unwrap();
+            let (_, removed_intel) = eng
+                .mark_false_positive(intel_fp_ip, "情报误报", None)
+                .unwrap();
+            assert_eq!(removed_intel, 1, "intel 规则必须被误报通道解封");
+            assert!(
+                eng.store
+                    .list_rules()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.name != "aisafeguard-blk-intel-fp"),
+                "intel 规则已从库中删除"
             );
 
             // P1 不降级：先有 IP 级抑制，再次驳回勾选误报后仍须是 IP 级

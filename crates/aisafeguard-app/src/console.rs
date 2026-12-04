@@ -31,7 +31,15 @@ pub trait Console: Send + Sync {
     fn list_events(&self, limit: u32, ip_filter: Option<&str>) -> anyhow::Result<Vec<EventRow>>;
     /// 规则展示模型（0.5.4 F1）：可解释封禁（来源 / 原因 / TTL 文案）
     fn list_rules(&self) -> anyhow::Result<Vec<crate::explain::RuleExplain>>;
-    fn list_proposals(&self, status: Option<&str>, limit: u32) -> anyhow::Result<Vec<ProposalRow>>;
+    /// 提案分页（T3d）：按 id 降序游标翻页，before=None 为第一页。
+    /// status 取值必须与 /api/proposals 的 allowlist 一致（pending|applied|
+    /// dismissed|applying 或 None=全部）。
+    fn list_proposals_page(
+        &self,
+        status: Option<&str>,
+        before: Option<i64>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<ProposalRow>>;
     fn list_ai_runs(&self, limit: u32) -> anyhow::Result<Vec<AiRunRow>>;
     fn stats_24h(&self) -> anyhow::Result<StatsSummary>;
     /// 一键清空 XDP map（0.5.1 G3，仅 Linux 快速层已附加时有意义）

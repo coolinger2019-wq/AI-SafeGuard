@@ -30,6 +30,11 @@ echo "[5/8] 升级前数据快照（python3 sqlite3 backup API 在线备份，�
 "${SSH[@]}" "$VPS" python3 - "$STAMP" <<'PY'
 import os, shutil, sqlite3, sys
 
+# 快照含事件库、蜜罐凭据哈希与配置：备份目录 0700、文件 0600，仅 root 可读。
+# umask 是进程级，只作用于本 Python 进程（不影响远端其他进程/服务）；
+# 先在块首收紧，后续 makedirs/sqlite/copy 新建的对象默认即只属主可访问。
+os.umask(0o077)
+
 stamp = sys.argv[1]
 data_dir = "/var/lib/aisafeguard"
 backup_root = os.path.join(data_dir, "backups")
@@ -37,7 +42,11 @@ bdir = os.path.join(backup_root, "pre-" + stamp)
 db = os.path.join(data_dir, "aisafeguard.db")
 if not os.path.exists(db):
     sys.exit("✗ 未找到主数据库 %s，中止升级（快照失败不换装）" % db)
-os.makedirs(bdir, exist_ok=True)
+os.makedirs(bdir, mode=0o700, exist_ok=True)
+# 历史 pre-* 目录本身仍是旧版本创建的 0755（本轮不改 prune 逻辑）；父目录
+# 收紧到 0700 后不可穿越，其中遗留的 0644 文件对非 root 不可达。要连旧目录
+# 本身也修正，可在下方 prune 时补 chmod。
+os.chmod(backup_root, 0o700)
 
 # 在线安全快照：sqlite3 backup API，含 WAL 中未 checkpoint 的内容（VPS 无 sqlite3 CLI）
 src = sqlite3.connect(db)
@@ -45,6 +54,8 @@ dst = sqlite3.connect(os.path.join(bdir, "aisafeguard.db"))
 src.backup(dst)
 dst.close()
 src.close()
+# sqlite 建库模式随 umask（此处已是 0600），显式 chmod 兜底不同 umask
+os.chmod(os.path.join(bdir, "aisafeguard.db"), 0o600)
 
 # credentials.db 在 <data_dir>/honeypot/ 下（main.rs:923 CredentialStore::open）。
 # 存在即必须拷贝成功：copy2 失败直接抛错 → ssh 非零 → 外层 set -e 在换装前中止
@@ -52,7 +63,7 @@ copied = []
 creds_src = os.path.join(data_dir, "honeypot", "credentials.db")
 creds_dst = os.path.join(bdir, "honeypot", "credentials.db")
 if os.path.exists(creds_src):
-    os.makedirs(os.path.dirname(creds_dst), exist_ok=True)
+    os.makedirs(os.path.dirname(creds_dst), mode=0o700, exist_ok=True)
     shutil.copy2(creds_src, creds_dst)
     copied.append("honeypot/credentials.db")
 else:
@@ -66,6 +77,13 @@ if os.path.exists(toml_src):
 
 if not copied:
     print("⚠ 快照清单为空（credentials.db 与 config.toml 均未找到），仅有主库快照", file=sys.stderr)
+
+# 显式收紧整棵快照：copy2 会保留源模式（旧节点可能是 0644），
+# 统一按「目录 0700 / 文件 0600」兜底
+for root, _dirs, files in os.walk(bdir):
+    os.chmod(root, 0o700)
+    for f in files:
+        os.chmod(os.path.join(root, f), 0o600)
 
 # 只保留最近 5 份 pre-*，超出删最旧
 pres = sorted(d for d in os.listdir(backup_root) if d.startswith("pre-"))

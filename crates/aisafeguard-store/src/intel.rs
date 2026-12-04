@@ -64,6 +64,42 @@ impl Store {
             .map_err(|e| Error::Store(e.to_string()))
     }
 
+    /// feed 下线清理：删除该源下不在本轮清单里的条目（仅成功拉取后调用；
+    /// 拉取失败不得清库）。max_entries 可达千级，把 keep 拼成单条 `NOT IN`
+    /// 会让参数个数随条目线性膨胀（SQL 变量上限 + 巨长 SQL 不划算），故用
+    /// TEMP 表整批装载 keep 集合再一条 DELETE 完成；装载与删除同事务，
+    /// TEMP 表用完即删（失败回滚不留残留）。
+    pub fn prune_intel_source(&self, source: &str, keep_values: &[String]) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| Error::Store(e.to_string()))?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS _intel_keep (value TEXT PRIMARY KEY)")
+            .map_err(|e| Error::Store(e.to_string()))?;
+        tx.execute("DELETE FROM _intel_keep", [])
+            .map_err(|e| Error::Store(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT OR IGNORE INTO _intel_keep (value) VALUES (?1)")
+                .map_err(|e| Error::Store(e.to_string()))?;
+            for value in keep_values {
+                stmt.execute(params![value])
+                    .map_err(|e| Error::Store(e.to_string()))?;
+            }
+        }
+        let removed = tx
+            .execute(
+                "DELETE FROM intel
+                 WHERE source = ?1 AND value NOT IN (SELECT value FROM _intel_keep)",
+                params![source],
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        tx.execute_batch("DROP TABLE IF EXISTS _intel_keep")
+            .map_err(|e| Error::Store(e.to_string()))?;
+        tx.commit().map_err(|e| Error::Store(e.to_string()))?;
+        Ok(removed)
+    }
+
     /// 情报订阅反馈：当前在库（未过期）条目数。
     pub fn intel_count(&self, now: i64) -> Result<i64> {
         let conn = self.lock()?;

@@ -124,13 +124,21 @@ impl Store {
     /// 同一攻击者每轮被 AI 重复提名 → 重复应用 churn，实测单 IP 被应用 38 次）。
     /// 覆盖语义：规则为任意端口（覆盖建议的任何端口粒度）；规则为具体端口时
     /// 需与建议端口一致（全端口建议不被端口级规则覆盖——升级到更大范围仍放行）。
-    pub fn active_rule_exists(&self, remote_ip: &str, local_port: Option<u16>) -> Result<bool> {
+    /// 过期过滤：expires_ts 已过但尚未被 60s 清扫删除的规则不算生效（否则调用方
+    /// 误判「已有封禁」而跳过重新封禁）；expires_ts NULL = 永不过期。
+    pub fn active_rule_exists(
+        &self,
+        remote_ip: &str,
+        local_port: Option<u16>,
+        now: i64,
+    ) -> Result<bool> {
         let n: i64 = self
             .lock()?
             .query_row(
                 "SELECT COUNT(*) FROM rules
-                 WHERE enabled = 1 AND remote_ip = ?1 AND (local_port IS NULL OR local_port IS ?2)",
-                params![remote_ip, local_port],
+                 WHERE enabled = 1 AND remote_ip = ?1 AND (local_port IS NULL OR local_port IS ?2)
+                   AND (expires_ts IS NULL OR expires_ts > ?3)",
+                params![remote_ip, local_port, now],
                 |r| r.get(0),
             )
             .map_err(|e| Error::Store(e.to_string()))?;

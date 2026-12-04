@@ -161,6 +161,8 @@ pub struct AisafeApp {
     ai_dismiss_id: Option<i64>,
     ai_dismiss_reason: String,
     ai_dismiss_fp: bool,
+    // AI 提案分页（T3d）：状态筛选 + 已加载窗口 + 是否有下一页
+    ai_paging: ai_tab::AiPaging,
     // 事件详情（0.5.6 F14）：选中事件的 id，详情面板从缓存按 id 取
     event_detail_id: Option<i64>,
     // 设置草稿（None = 未编辑；进入设置页时从引擎取）
@@ -312,6 +314,7 @@ impl AisafeApp {
             ai_dismiss_id: None,
             ai_dismiss_reason: String::new(),
             ai_dismiss_fp: false,
+            ai_paging: ai_tab::AiPaging::default(),
             event_detail_id: None,
             settings_draft: None,
             settings_page: SettingsPage::default(),
@@ -363,7 +366,11 @@ impl AisafeApp {
             .list_events(300, (!filter.is_empty()).then_some(filter.as_str()))
             .unwrap_or_default();
         self.cache.rules = self.eng.list_rules().unwrap_or_default();
-        self.cache.proposals = self.eng.list_proposals(None, 100).unwrap_or_default();
+        // T3d：提案列表只在 AI 页轮询刷新，避免其他页面每 2 秒远程重拉；
+        // 首次进入 AI 页由侧栏切换处立即补拉。
+        if self.tab == Tab::Ai {
+            self.refresh_ai_proposals();
+        }
         self.cache.runs = self.eng.list_ai_runs(8).unwrap_or_default();
         self.cache.feedback = self.eng.list_feedback().unwrap_or_default();
         self.cache.fed_panel = self.eng.fed_panel().ok();
@@ -471,6 +478,10 @@ impl AisafeApp {
                             )
                             .clicked()
                         {
+                            // 切到 AI 页立即拉一次提案（轮询只在 AI 页执行）
+                            if tab == Tab::Ai && self.tab != Tab::Ai {
+                                self.refresh_ai_proposals();
+                            }
                             self.tab = tab;
                         }
                     });

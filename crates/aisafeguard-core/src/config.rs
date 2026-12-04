@@ -676,7 +676,10 @@ impl Default for IntelSource {
 
 impl IntelSource {
     pub fn valid(&self) -> bool {
-        !self.name.is_empty()
+        // local_honeypot 是内置本地源的保留名：同名配置会与本轮蜜罐 IP 集合
+        // 互相 prune（各自清掉对方的条目），解析落盘前直接拒绝
+        self.name != "local_honeypot"
+            && !self.name.is_empty()
             && self
                 .name
                 .chars()
@@ -857,6 +860,60 @@ pub struct ExposureConfig {
     pub auto_scan_secs: u64,
 }
 
+/// 配置文件私有写（Unix）：创建即 0600、写入后 set_permissions 兜底 0600。
+///
+/// 首次创建、删除后重建、换路径都走这里——否则按远端 umask 022 会落成 0644。
+/// `OpenOptionsExt::mode` 消除「write 后 chmod」的暴露窗口，set_permissions 兜底
+/// 「文件此前已存在且模式不对」的场景；收紧失败即报错（静默留下同机可读的配置
+/// 不可接受）。
+#[cfg(unix)]
+fn write_private(path: &Path, data: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| Error::Config(format!("写入配置失败 {path:?}: {e}")))?;
+    file.write_all(data.as_bytes())
+        .map_err(|e| Error::Config(format!("写入配置失败 {path:?}: {e}")))?;
+    drop(file);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| Error::Config(format!("配置权限收紧失败 {path:?}: {e}")))
+}
+
+/// 非 Unix（Windows）：无 POSIX 模式位，访问控制由 ACL 承担，仅写入。
+#[cfg(not(unix))]
+fn write_private(path: &Path, data: &str) -> Result<()> {
+    std::fs::write(path, data).map_err(|e| Error::Config(format!("写入配置失败 {path:?}: {e}")))
+}
+
+/// 建配置父目录并按需收紧（Unix）。
+///
+/// - 空 `parent`（`Path::new("config.toml").parent()` 为 `Some("")`，即 `--config`
+///   传裸文件名）直接返回：create_dir_all/chmod 对空路径没有意义；
+/// - 只对**本次新建**的目录 chmod 0700：`--config` 可指向任意路径，对既有目录
+///   （如 /tmp）统一 chmod 会误伤宿主；
+/// - 仅直接父目录 0700（末级阻断穿越），中间级沿用 umask。
+fn ensure_private_parent(parent: &Path) -> Result<()> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let existed = parent.exists();
+    std::fs::create_dir_all(parent)
+        .map_err(|e| Error::Config(format!("创建配置目录失败 {parent:?}: {e}")))?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| Error::Config(format!("配置目录权限收紧失败 {parent:?}: {e}")))?;
+    }
+    Ok(())
+}
+
 impl AppConfig {
     /// 配置语义校验（解析成功后、落盘/生效前）。当前约束监听器名；
     /// 后续新增跨字段约束统一挂这里，避免各写路径漏校验。
@@ -867,10 +924,8 @@ impl AppConfig {
     /// 返回 (配置, 文件是否为本次新建)
     pub fn load(path: &Path) -> Result<(Self, bool)> {
         if !path.exists() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| Error::Config(format!("创建配置目录失败: {e}")))?;
-            }
+            // 建目录与 0600/0700 权限统一由 save 负责（这里不再预先建目录，
+            // 否则 save 看到目录已存在就跳过 0700 收紧）
             let cfg = Self::default();
             cfg.save(path)?;
             return Ok((cfg, true));
@@ -906,8 +961,7 @@ impl AppConfig {
             }
             let cleaned = toml::to_string_pretty(&value)
                 .map_err(|e| Error::Config(format!("序列化配置失败: {e}")))?;
-            std::fs::write(path, cleaned)
-                .map_err(|e| Error::Config(format!("写回配置失败: {e}")))?;
+            write_private(path, &cleaned)?;
         }
         let cfg: Self = value
             .try_into()
@@ -918,13 +972,11 @@ impl AppConfig {
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::Config(format!("创建配置目录失败: {e}")))?;
+            ensure_private_parent(parent)?;
         }
         let raw = toml::to_string_pretty(self)
             .map_err(|e| Error::Config(format!("序列化配置失败: {e}")))?;
-        std::fs::write(path, raw).map_err(|e| Error::Config(format!("写入配置失败: {e}")))?;
-        Ok(())
+        write_private(path, &raw)
     }
 
     pub fn default_path() -> PathBuf {
@@ -1039,6 +1091,14 @@ mod tests {
         // 明文 key 的搬移在 AppConfig::load 的 pre-pass 里完成，不靠结构体兼容
         let raw = "[ai]\napi_key = \"\"\n";
         assert!(toml::from_str::<AppConfig>(raw).is_err());
+    }
+
+    /// `--config config.toml`（裸文件名）的 parent 是空路径：必须直接放行，
+    /// 不得对空路径 create_dir_all/chmod（否则 save 在写文件前就失败）。
+    /// 不触碰文件系统，因此不依赖当前工作目录、可与其他用例并行。
+    #[test]
+    fn empty_parent_is_noop() {
+        ensure_private_parent(Path::new("")).unwrap();
     }
 
     /// 热更/重启分界契约（0.4.0 A4/A5）：各需重启项的判定分支。
@@ -1301,7 +1361,35 @@ auto_block = true
         bad.sources[0].name = "feodo_c2".into();
         bad.sources[0].ttl_secs = 0;
         assert!(!bad.valid());
+        // 保留名：与内置本地源同名会互相 prune，必须拒绝
+        bad.sources[0].ttl_secs = 86_400;
+        bad.sources[0].name = "local_honeypot".into();
+        assert!(!bad.valid(), "local_honeypot 是保留名");
         assert!(IntelConfig::default().valid());
+    }
+
+    /// P3-f：情报源保留名 local_honeypot 单测——同名配置会与内置本地源
+    /// 互相 prune（各自清掉对方的条目），valid() 必须拒绝。
+    #[test]
+    fn intel_source_reserved_name_rejected() {
+        let reserved = IntelSource {
+            name: "local_honeypot".into(),
+            url: "https://example.com/list.txt".into(),
+            ..Default::default()
+        };
+        assert!(!reserved.valid(), "保留名必须非法");
+        let cfg = IntelConfig {
+            enabled: true,
+            sources: vec![reserved],
+            ..Default::default()
+        };
+        assert!(!cfg.valid(), "启用态含保留名整组非法");
+        let normal = IntelSource {
+            name: "feodo_c2".into(),
+            url: "https://example.com/list.txt".into(),
+            ..Default::default()
+        };
+        assert!(normal.valid());
     }
 
     /// H140 示例配置防漂移：(1) docs/config.example.toml 必须能解析进
@@ -1414,5 +1502,98 @@ kind = "mysql"
             let err = cfg_with(&[reserved]).validate().unwrap_err().to_string();
             assert!(err.contains("保留名"), "{reserved}: {err}");
         }
+    }
+}
+
+/// 配置文件/目录权限（T5d）：配置含监听面与路径等部署细节，Unix 下
+/// 文件 0600、新建目录 0700，仅属主可读写（纵深防御，配置文件本身不含秘密）。
+#[cfg(all(test, unix))]
+mod perm_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// 每次用独立临时根目录，避免与真实配置路径或其他用例互相影响。
+    fn tmp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "asg-config-perm-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// 首次保存：文件 0600，本次新建的父目录 0700。
+    #[test]
+    fn save_creates_0600_file_and_0700_dir() {
+        let root = tmp_root("new");
+        let dir = root.join("aisafeguard");
+        let path = dir.join("config.toml");
+        AppConfig::default().save(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600, "配置文件必须 0600");
+        assert_eq!(mode_of(&dir), 0o700, "新建配置目录必须 0700");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 旧版本遗留的 0644 文件在保存时就地收紧到 0600（升级路径）。
+    #[test]
+    fn save_tightens_existing_0644() {
+        let root = tmp_root("existing");
+        let path = root.join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        AppConfig::default().save(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600, "已有 0644 文件保存后必须 0600");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 已有 0600 文件重复保存后模式不变（日常设置保存路径）。
+    #[test]
+    fn save_keeps_existing_0600() {
+        let root = tmp_root("keep");
+        let path = root.join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        AppConfig::default().save(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600, "已有 0600 文件保存后仍 0600");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 既有父目录不改模式：--config 可指向任意路径，统一 chmod 0700 会误伤宿主
+    /// （如 /tmp）。该目录下的配置文件本身仍为 0600。
+    #[test]
+    fn save_leaves_existing_dir_mode_untouched() {
+        let root = tmp_root("parent");
+        let dir = root.join("shared");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("config.toml");
+
+        AppConfig::default().save(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&dir), 0o755, "既有父目录不收紧");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 首次启动（load 自动生成默认配置）同样落在 0600/0700。
+    #[test]
+    fn load_creates_private_default_config() {
+        let root = tmp_root("load");
+        let dir = root.join("aisafeguard");
+        let path = dir.join("config.toml");
+        let (_, created) = AppConfig::load(&path).unwrap();
+        assert!(created);
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&dir), 0o700);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

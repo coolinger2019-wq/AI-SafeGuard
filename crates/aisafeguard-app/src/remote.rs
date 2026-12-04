@@ -146,11 +146,19 @@ impl Console for RemoteConsole {
         Ok(self.get("/api/rules")?.json()?)
     }
 
-    fn list_proposals(&self, status: Option<&str>, limit: u32) -> anyhow::Result<Vec<ProposalRow>> {
-        let path = match status {
-            Some(s) => format!("/api/proposals?status={s}&limit={limit}"),
-            None => format!("/api/proposals?limit={limit}"),
-        };
+    fn list_proposals_page(
+        &self,
+        status: Option<&str>,
+        before: Option<i64>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<ProposalRow>> {
+        let mut path = format!("/api/proposals?limit={limit}");
+        if let Some(s) = status {
+            path.push_str(&format!("&status={s}"));
+        }
+        if let Some(id) = before {
+            path.push_str(&format!("&before={id}"));
+        }
         Ok(self.get(&path)?.json()?)
     }
 

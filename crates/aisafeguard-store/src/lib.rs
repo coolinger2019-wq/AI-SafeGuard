@@ -288,6 +288,9 @@ CREATE TABLE IF NOT EXISTS rules (
     promoted   INTEGER NOT NULL DEFAULT 0
 );
 
+-- 去重/误报解封均按 remote_ip 点查（active_rule_exists、mark_false_positive）
+CREATE INDEX IF NOT EXISTS idx_rules_remote_ip ON rules(remote_ip);
+
 CREATE TABLE IF NOT EXISTS proposals (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     created_ts      INTEGER NOT NULL,
@@ -763,6 +766,7 @@ mod tests {
     #[test]
     fn active_rule_exists_scope_semantics() {
         let store = tmp_store("active-rule-scope");
+        let now = aisafeguard_core::now_ts();
         // 全端口规则（local_port = NULL）
         store
             .insert_rule(
@@ -777,13 +781,15 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(store.active_rule_exists("203.0.113.7", None).unwrap());
+        assert!(store.active_rule_exists("203.0.113.7", None, now).unwrap());
         assert!(
-            store.active_rule_exists("203.0.113.7", Some(8081)).unwrap(),
+            store
+                .active_rule_exists("203.0.113.7", Some(8081), now)
+                .unwrap(),
             "全端口覆盖端口级建议"
         );
         assert!(
-            !store.active_rule_exists("203.0.113.8", None).unwrap(),
+            !store.active_rule_exists("203.0.113.8", None, now).unwrap(),
             "其他 IP 不受影响"
         );
         // 端口级规则
@@ -800,13 +806,19 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(store.active_rule_exists("203.0.113.9", Some(8081)).unwrap());
         assert!(
-            !store.active_rule_exists("203.0.113.9", Some(9999)).unwrap(),
+            store
+                .active_rule_exists("203.0.113.9", Some(8081), now)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .active_rule_exists("203.0.113.9", Some(9999), now)
+                .unwrap(),
             "不同端口不覆盖"
         );
         assert!(
-            !store.active_rule_exists("203.0.113.9", None).unwrap(),
+            !store.active_rule_exists("203.0.113.9", None, now).unwrap(),
             "端口级规则不覆盖全端口建议（升级到更大范围应放行）"
         );
         // 禁用规则不计入
@@ -816,8 +828,37 @@ mod tests {
                 .unwrap();
         }
         assert!(
-            !store.active_rule_exists("203.0.113.7", None).unwrap(),
+            !store.active_rule_exists("203.0.113.7", None, now).unwrap(),
             "禁用规则不算生效"
+        );
+    }
+
+    /// active_rule_exists 过期过滤：expires_ts 已过但尚未被清扫的规则不算生效；
+    /// NULL（永久规则）永不过期。
+    #[test]
+    fn active_rule_exists_filters_expired() {
+        let store = tmp_store("active-rule-expiry");
+        let now = aisafeguard_core::now_ts();
+        let mk = |name: &str, ip: &str, expires_ts: Option<i64>| {
+            store
+                .insert_rule(name, "in", "any", ip, None, "manual", "", "", expires_ts)
+                .unwrap();
+        };
+        mk("blk-expired", "203.0.113.7", Some(now - 1));
+        mk("blk-live", "203.0.113.8", Some(now + 3600));
+        mk("blk-forever", "203.0.113.9", None);
+
+        assert!(
+            !store.active_rule_exists("203.0.113.7", None, now).unwrap(),
+            "过期未清扫的规则不算生效"
+        );
+        assert!(
+            store.active_rule_exists("203.0.113.8", None, now).unwrap(),
+            "未过期规则生效"
+        );
+        assert!(
+            store.active_rule_exists("203.0.113.9", None, now).unwrap(),
+            "NULL 永不过期"
         );
     }
 
@@ -1524,6 +1565,122 @@ mod tests {
             store.upsert_intel(&[mk("feodo_c2", "high", true)]).unwrap(),
             1
         );
+    }
+
+    /// feed 下线清理：只删指定源的陈旧条目（其他源不受影响）；空 keep 清空该源；
+    /// 千级 keep 走 TEMP 表批量装载，不把参数个数撑进单条 SQL。
+    #[test]
+    fn prune_intel_source_scopes_and_batches() {
+        let store = tmp_store("intel-prune");
+        let now = aisafeguard_core::now_ts();
+        let mk = |source: &str, value: String| {
+            (
+                source.to_string(),
+                "c2".to_string(),
+                value,
+                "high".to_string(),
+                now,
+                now + 86400,
+                false,
+            )
+        };
+        store
+            .upsert_intel(&[
+                mk("feodo_c2", "203.0.113.1".into()),
+                mk("feodo_c2", "203.0.113.2".into()),
+                mk("mirror", "203.0.113.3".into()),
+                mk("mirror", "203.0.113.4".into()),
+            ])
+            .unwrap();
+        let values = || {
+            let mut v: Vec<(String, String)> = store
+                .active_intel(now)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.source, r.value))
+                .collect();
+            v.sort();
+            v
+        };
+
+        // 只保留 feodo 的 .1：删 .2，mirror 两条原样保留
+        assert_eq!(
+            store
+                .prune_intel_source("feodo_c2", &["203.0.113.1".to_string()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            values(),
+            vec![
+                ("feodo_c2".to_string(), "203.0.113.1".to_string()),
+                ("mirror".to_string(), "203.0.113.3".to_string()),
+                ("mirror".to_string(), "203.0.113.4".to_string()),
+            ]
+        );
+        // 空 keep = 清空该源（仍不碰其他源）
+        assert_eq!(store.prune_intel_source("mirror", &[]).unwrap(), 2);
+        assert_eq!(
+            values(),
+            vec![("feodo_c2".to_string(), "203.0.113.1".to_string())]
+        );
+
+        // 1200 条 keep：超 SQLite 单语句参数上限（999），必须走批量装载
+        let many: Vec<String> = (0..1200)
+            .map(|i| format!("198.51.{}.{}", i / 256, i % 256))
+            .collect();
+        let rows: Vec<_> = many.iter().map(|v| mk("big", v.clone())).collect();
+        store.upsert_intel(&rows).unwrap();
+        assert_eq!(
+            store.prune_intel_source("big", &many).unwrap(),
+            0,
+            "全部在当前清单 → 零删除"
+        );
+        assert_eq!(
+            store.prune_intel_source("big", &[]).unwrap(),
+            1200,
+            "空 keep 清空该源"
+        );
+        assert_eq!(
+            values(),
+            vec![("feodo_c2".to_string(), "203.0.113.1".to_string())]
+        );
+    }
+
+    /// P3-j：同 value 被多个源收录时，intel 行只记最后写入的 source（upsert
+    /// 冲突语义）；prune 非当前 source 不会删掉该行——记录现有优先级，不改逻辑。
+    #[test]
+    fn prune_intel_source_shared_value_follows_current_source() {
+        let store = tmp_store("intel-prune-shared");
+        let now = aisafeguard_core::now_ts();
+        let mk = |source: &str, value: &str| {
+            (
+                source.to_string(),
+                "c2".to_string(),
+                value.to_string(),
+                "high".to_string(),
+                now,
+                now + 86400,
+                false,
+            )
+        };
+        store
+            .upsert_intel(&[mk("source_a", "203.0.113.7")])
+            .unwrap();
+        store
+            .upsert_intel(&[mk("source_b", "203.0.113.7")])
+            .unwrap();
+        assert_eq!(
+            store.active_intel(now).unwrap()[0].source,
+            "source_b",
+            "同 value 后写者持有 source"
+        );
+        // prune source_a（空 keep）：行已归 source_b，不得误删
+        assert_eq!(store.prune_intel_source("source_a", &[]).unwrap(), 0);
+        assert_eq!(store.active_intel(now).unwrap().len(), 1);
+        // prune source_b 才轮到该行
+        assert_eq!(store.prune_intel_source("source_b", &[]).unwrap(), 1);
+        assert!(store.active_intel(now).unwrap().is_empty());
     }
 
     /// rule_id 落库（0.7 F740）：Detection 的规则 ID 进 events 表——
