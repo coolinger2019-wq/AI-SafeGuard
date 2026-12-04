@@ -551,3 +551,47 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
 - **既有遗留继续**：notify webhook（阻塞）、intel 误报不解封/feed 下线残留、
   config.toml 755、active_rule_exists 过期窗口、高危 pending 去重副作用、
   SSH 凭据证据盲区、慢窗检测候选
+
+# 2026-12-05 第四批（12-04 自审 74-78 + backlog 安全项 + v0.9.5）
+
+> 自审来源：`suggestions/2026-12-04.md`（16:11），对应 suggestions 表 74-78
+> （5 条 pending；12-05 报告尚未生成）。生产现状：pending 241（55 high/critical）、
+> ai_rules_live_24h=30 / ai_applied_24h=51、fp_marks=0、v0.9.4 运行中。
+
+## 可行性评估（74-78）
+
+| # | 意见 | 裁决 |
+|---|---|---|
+| 74 | 驳回未回流误报库（P1） | **已实施并答复**：v0.9.3 已上线"驳回必填原因+FP 标记闭环"；1075 条历史 dismissed 经复核全部是超时归档（人工驳回 0），fp_marks=0 是"没有人工驳回发生"，不是闭环未接线。无需改码，答复引用 #63 证据 |
+| 75 | 配额 30 偏紧，建议 60-80（P2） | **拒绝（数据复核）**：cap=滚动 24h 内存活 AI 规则数；42/天应用来自短 TTL 轮换；提 40/45 仅多解锁约 10-17 条，pending 主体无证据；保持 30 |
+| 76 | TTL 3d→7d/30d（P2） | **拒绝**：3d 覆盖约 93% 观测回归；7d/30d 规则量 2.1-6.5x（复核修正后仍数量级差）且误封滞留放大；保持 3d |
+| 77 | 豁免 IP 无到期/审计（P2） | **拒绝**：58.209.211.132 为运营者家出口，单操作员场景故意豁免（#54 已关闭）；无常驻审计需求 |
+| 78 | capture enforce=false，未阻断（P2） | **保持观测**：抓包≠执法是默认设计；Linux AF_PACKET 无 driver_sha256（#52）；开启需独立灰度与误封评估 |
+
+## 本轮任务（backlog 安全/可用性，不来自自审复发项）
+
+- **T1d 数据评估（VPS 只读）**：①凭据证据通道可行性——若把 credential_observed
+  计入 auto_apply 证据（阈值 3/5），当前 241 pending 中多少 IP 会获得资格、预计
+  新增封禁量、误报风险代理（重犯率/扫描器判定）；②74 的前提复核（dismissed 中
+  人工 vs 超时归档、fp_feedback 使用情况）；③豁免 IP 近 7d 活动量与如果移除会
+  不会误封；④capture enforce 开启的前置缺口（driver_sha256/旁路比对）
+- **T2d 情报安全 bundle（code）**：①`apply_intel_source` 增加 active_fp 门槛
+  （被标记误报的 IP 不再被情报重新封禁）；②feed 下线条目清理（成功拉取后按源
+  删除本轮不存在的条目，注意 SQLite 参数上限分批）；③`active_rule_exists` 增加
+  expires_ts 过滤（避免过期未清理规则导致误判已有封禁）；测试覆盖
+- **T3d GUI 提案分页（code）**：GUI AI 页沿用 100 条上限——接 `list_proposals_page`
+  加"加载更多"与状态筛选，复用 Web 的交互语义；测试/双变体编译
+- **T4d VPS 权限卫生（ops）**：config.toml 及 backups 目录/文件收紧（600/700；
+  注意 app 保存配置可能重置，记录现状与残余风险）；不改其他
+- **T5d 评审答复**：通过 suggestions API 答复 74-78（T1d 证据落地后执行）
+- **T6d v0.9.5 发版 + 部署**：版本/CHANGELOG/tag/CI release/deploy + 验证
+  （intel FP 门槛、GUI 分页、敏感权限）
+- **T7d 收尾**：plan 记录（含 T1d 结论、答复内容、发版部署数据）+ 双推 + CI
+
+## 波次编排
+
+- Wave 1：T1d（VPS 只读）∥ T2d（code，engine/store 情报域）
+- Wave 2：T3d（code，gui 域）∥ T4d（VPS ops）——介质/文件不冲突
+- Wave 3：T5d 答复（依 T1d）→ T6d 发版部署（顺序）
+- Wave 4：T7d 收尾
+- 每个任务后独立 code-reviewer；修复后按显式路径提交
