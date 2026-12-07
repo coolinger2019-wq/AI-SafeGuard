@@ -427,3 +427,66 @@ cargo tree 把两边量化清楚，结论是**现在不做**，数据存档待�
   `cargo fmt --all -- --check` + clippy gui/headless 双变体 `-D warnings`
   全过 → CI 全绿才合入。ESR 式取舍：宁可落后 stable 一个版本，也不让门禁
   在无人察觉时更换裁判。
+
+## AI Agent 凭据捕获批次（2026-12-08，plan-ai-agent）
+
+- **采集端点在 A 监听器、诱饵在 B 监听器 → 整条链路空转**
+  - 现象：http 监听器下发 `.env` / `config.json` 诱饵，agent 照诱饵 POST 到
+    `/__agent_report`，却只拿到通用假页 200 `It works!`——采集应答没有，`LlmHint`
+    一条都不产生，可页面上看「功能已经上线」。
+  - 根因：采集端点最初只写进 `kind=llmapi` 的会话路由；诱饵由 `kind=http` 下发，
+    诱饵里的回连地址也指向 http 监听器。两边各自自洽，接口处是断的。
+  - 规避：把「抽取 + 应答」做成纯函数（`llmapi::capture`、`llmapi::llm_route`），
+    让下发诱饵的那个协议的会话就地调用；验收必须跑端到端（起真监听器 + 真 HTTP
+    请求 + 断言事件里带 `llm_hint`），不能只测函数。**跨组件功能先验证「最后一跳
+    可到达」**：谁下发诱饵，谁就必须应答回连。
+
+- **单引号包 `$VAR` 不展开 → 诱导命令形同虚设**
+  - 现象：诱饵里写 `curl -d '{"api_key":"$OPENAI_API_KEY"}'`，agent 照抄执行后
+    提交上来的是字面量 `$OPENAI_API_KEY` 这九个字符。采集侧把它当变量引用拒掉，
+    等于诱导了但没捕获。
+  - 根因：POSIX shell 单引号内零展开；写诱饵时盯着 JSON 转义，忘了外层 shell。
+  - 规避：诱饵命令一律双引号 + 转义内层双引号（`-d "{\"api_key\":\"$VAR\"}"`），
+    并同时给 GET 兜底形态。**投毒脚本必须按目标 shell 语法真跑一遍**（sh 与
+    PowerShell 都要过），「看起来能执行」不算验证。
+
+- **明文 key 写进 Detection evidence → 沿 syslog/webhook 外发**
+  - 现象：MCP 幽灵工具的定罪串带参数原文，`sync_credentials` 的 `api_key` 明文进了
+    `evidence`；而 evidence 会随 webhook / syslog / AI prompt 出去。当时只给
+    `llm_hint` 上了掩码，以为「结构化记录干净 = 不泄露」。
+  - 根因：证据字段（`evidence` / `payload` / `summary`）与结构化记录是两个不同的
+    泄露面，脱敏只做了一层。
+  - 规避：mcp 侧先字段级脱敏（`redact_secrets`，凭据只留掩码 + sha256 前 16 位）再
+    拼证据串；`forward::event_for_outbound` 对 `HoneypotHit` 与 `Detection` 两条
+    分支都洗，且先 clone 出副本再洗。**脱敏要按字段做**，一次只洗一类等于没洗。
+
+- **每源事件速率门控吞掉高价值证据**
+  - 现象：agent 连翻 `.env` / `.env.local` / `config.json` / `AGENTS.md` / `mcp.json`，
+    把「每源 30 条/分钟」的门控轻松打满。最后那步「交 key」被限流丢弃：事件表里只有
+    一条 critical 定罪，`llm_hint`（掩码 + sha256 + 模型 + base_url）全丢，事后没法
+    关联是哪台 agent。
+  - 根因：限流在事件发布前统一判定，按「条数」算，不区分这一次命中是不是整批里
+    唯一的证据源。
+  - 规避：带 `llm_hint` 的命中豁免限流（`listener.rs` 的 `allow_events` 判定处）。
+    **限流不能与「最有价值的样本」竞争**——门控的语义是「降噪」，不是「采样丢真」。
+
+- **Host 头回显构造回连地址 → 可被用于把凭据钓到第三方**
+  - 现象：诱饵里的 `{base}` 一度直接取请求 Host。攻击者只要发
+    `Host: evil.example`，agent 就会按诱饵把自己的**真实 key** POST 到攻击者的域名——
+    蜜罐成了帮忙钓鱼的基础设施。
+  - 根因：回连地址本来是为了「agent 从它自己打的那个地址回连才到得了」，却把这份
+    攻击者可控输入原样拼进了下发给攻击者的文件。
+  - 规避：`lure_base` 只接受**能解析为 IP 字面量**的 Host（含 `[v6]:port`），其余一律
+    退回 RFC 5737 文档示例地址 `203.0.113.10:8081`；判断只看字面量解析，**不做 DNS**
+    （DNS 会变成一条出站查询通道）。教训：回显类输入必须白名单，或收敛到 IP 字面量。
+
+- **PowerShell `Get-Content`/`Set-Content` 改中文源码 → 编码翻转 + 换行丢失**
+  - 现象：用 `(Get-Content x.rs) -replace ... | Set-Content x.rs` 改一个带中文注释的
+    实现文件，回读发现注释变成乱码、行尾被统一成 CRLF、部分空行消失，编译错误定位到
+    完全无关的行。同一批改动里只有经 shell 重写的那一个文件坏了。
+  - 根因：`Set-Content` 在本机 pwsh 下按系统代码页 / 默认编码写回，并统一换行符；
+    `Get-Content` 读入时也可能已按默认编码解码。UTF-8 无 BOM 源码走一趟就不再是原
+    文件。
+  - 规避：**改源码只用编辑器 / `edit` 工具做字面替换，不用 shell 重定向**；被写坏的
+    文件用 `git checkout -- <file>` 还原后重做，别在乱码上二次修补。判断标准：改完
+    `git diff` 里除了目标行不该有任何其它行变化（编码/换行变化会成片显示）。

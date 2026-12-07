@@ -238,6 +238,8 @@ fn start_fs_watcher(paths: Vec<PathBuf>, bus: EventBus, canary: Arc<CanaryState>
                     payload: display,
                     http_hint: None,
                     interaction: None,
+                    // 文件系统蜜饵不涉及 AI Agent 采集（只有 llmapi/http/mcp 采集路径会填）
+                    llm_hint: None,
                 });
             }
         }

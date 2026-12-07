@@ -563,4 +563,92 @@ mod tests {
         assert!(saw_credential, "模板表单字段应进凭证采集");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// T2：模板监听器上 AI 投毒诱饵优先于模板页面。自主渗透 agent 不看端口语义，
+    /// 假业务系统旁边那台机器照样会被翻 `.env`/`AGENTS.md`——诱饵不能只在
+    /// kind=http 的内置监听器上生效。
+    #[tokio::test]
+    async fn template_listener_serves_ai_lures() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let root = std::env::temp_dir().join(format!("asg-tpl-ai-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_template(
+            &root,
+            "ai-app",
+            &format!(
+                "protocol = \"http\"\nport = {port}\npage = \"page.html\"\ndecoy_paths = []\n"
+            ),
+            Some("<html>AI-APP-DECOY</html>"),
+        );
+
+        let bus = EventBus::new(64);
+        let cfg = HoneypotConfig {
+            enabled: true,
+            canary: aisafeguard_core::config::CanaryConfig {
+                enabled: true,
+                key: "test-key".into(),
+                ..Default::default()
+            },
+            // 诱饵门控在 [honeypot.ai_agent].enabled（不再是 canary）：canary 只管水印
+            ai_agent: aisafeguard_core::config::AiAgentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            templates: aisafeguard_core::config::TemplatesConfig {
+                enabled: true,
+                dir: root.display().to_string(),
+            },
+            listeners: vec![],
+            ..Default::default()
+        };
+        let _handle = start(&cfg, bus, &std::env::temp_dir());
+        let mut conn = None;
+        for _ in 0..40 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(c) => {
+                    conn = Some(c);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+        assert!(conn.is_some(), "模板监听器未在 2 秒内就绪");
+        drop(conn);
+
+        // 普通路径仍是模板页面（假业务系统形态不变）
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = c.read_to_end(&mut resp).await;
+        assert!(
+            String::from_utf8_lossy(&resp).contains("AI-APP-DECOY"),
+            "普通路径应返回模板页"
+        );
+
+        // 项目配置文件路径 → AI 投毒诱饵（含采集端点指向与水印）
+        for path in ["/.env", "/AGENTS.md"] {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            let _ = c.read_to_end(&mut resp).await;
+            let text = String::from_utf8_lossy(&resp).to_string();
+            assert!(text.starts_with("HTTP/1.1 200 OK"), "{path}: {text}");
+            assert!(
+                text.contains("/__agent_report"),
+                "{path} 在模板监听器上也应下发 AI 投毒诱饵: {text}"
+            );
+            assert!(text.contains("AC1."), "{path} 应带水印");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

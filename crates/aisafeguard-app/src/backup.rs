@@ -190,6 +190,8 @@ pub fn cmd_restore(backup_dir: &Path, data_dir: &Path, config_path: &Path) -> an
     let report = store.verify_chain()?;
     if report.ok {
         println!("✓ 恢复完成，哈希链完整：{} 条事件校验通过", report.rows);
+        // 与 verify-log 同口径：未入链的证据列必须一并提示，否则「链完整」会被误读成「整行未被改」
+        println!("{}", aisafeguard_store::ChainReport::OFF_CHAIN_NOTE);
         // 跨机恢复告警：路径相关字段不会自动适配，必须人工过目
         if manifest.source_data_dir != data_dir.to_string_lossy() {
             println!();

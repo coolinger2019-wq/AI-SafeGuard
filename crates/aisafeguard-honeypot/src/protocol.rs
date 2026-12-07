@@ -25,6 +25,7 @@ pub(crate) async fn ssh_session(
         http_hint: None,
         interaction: None,
         credentials: Vec::new(),
+        llm_hint: None,
     })
 }
 
@@ -55,6 +56,7 @@ pub(crate) async fn telnet_session(
         http_hint: None,
         interaction: None,
         credentials,
+        llm_hint: None,
     })
 }
 
@@ -68,5 +70,6 @@ pub(crate) async fn generic_session(s: &mut TcpStream) -> std::io::Result<Sessio
         http_hint: None,
         interaction: None,
         credentials: Vec::new(),
+        llm_hint: None,
     })
 }

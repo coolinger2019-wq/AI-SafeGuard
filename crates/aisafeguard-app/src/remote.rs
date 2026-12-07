@@ -166,6 +166,17 @@ impl Console for RemoteConsole {
         Ok(self.get(&format!("/api/ai/runs?limit={limit}"))?.json()?)
     }
 
+    fn list_llm_captures(&self, limit: u32) -> anyhow::Result<Vec<crate::engine::LlmCaptureRow>> {
+        // 失败**不要**在这里吞成空列表：旧服务没有 /api/ai-agents（404）或服务暂时
+        // 不可达时必须把错误交给调用方——GUI 的 refresh_cache 会把它存进
+        // `Cache.llm_captures_err` 并渲染「读取 AI 捕获失败…不代表没有探测」。
+        // 吞掉就会把「读不到」显示成「没被探测」，正好是审查第 6 条那个坑。
+        Ok(self
+            .get(&format!("/api/ai-agents?limit={limit}"))?
+            .json::<crate::engine::AiAgentsView>()?
+            .captures)
+    }
+
     fn stats_24h(&self) -> anyhow::Result<StatsSummary> {
         Ok(self.get("/api/stats")?.json()?)
     }

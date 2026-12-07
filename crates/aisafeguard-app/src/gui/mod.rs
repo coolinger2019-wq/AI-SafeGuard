@@ -1,3 +1,4 @@
+mod ai_agent_tab;
 mod ai_tab;
 mod dashboard;
 mod events_tab;
@@ -21,8 +22,13 @@ use aisafeguard_store::{AiRunRow, EventRow, ProposalRow, StatsSummary};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
 use crate::console::{Console, LiveEvent};
-use crate::engine::StatusReport;
+use crate::engine::{LlmCaptureRow, StatusReport};
 use crate::explain::RuleExplain;
+
+/// AI 攻击面列表一次取多少条：GUI 每 2 秒刷新，取最新一屏够用，
+/// 别把整张事件表搬进内存（历史数据在事件页/API 里翻）。
+/// 页面文案按这个数字说「最近 N 条内」——计数是窗口口径，不是全库总量。
+pub(crate) const AI_AGENT_LIST_LIMIT: u32 = 200;
 
 // 语义取色（多套配色方案可切换，定义与调色板见 gui/theme.rs）。
 // 子页面的 `use super::*` 依赖这些再导出。
@@ -37,7 +43,7 @@ pub(crate) use theme::{
 
 /// 监听表协议枚举（H130 基础校验的合法取值；未知 kind 运行时按 generic 处理）。
 /// F791/F794 新协议随批次加入——GUI 与后端 kind 集合必须同步（H150 教训）。
-pub(crate) const LISTENER_KINDS: [&str; 11] = [
+pub(crate) const LISTENER_KINDS: [&str; 12] = [
     "ssh",
     "http",
     "telnet",
@@ -49,6 +55,7 @@ pub(crate) const LISTENER_KINDS: [&str; 11] = [
     "rdp",
     "docker",
     "elasticsearch",
+    "llmapi",
 ];
 
 /// kind 原始值 → 显示名（蜜罐页卡片 / 监听表编辑器共用）
@@ -65,6 +72,8 @@ pub(crate) fn kind_display(kind: &str) -> &str {
         "rdp" => "RDP",
         "docker" => "Docker API",
         "elasticsearch" => "Elasticsearch",
+        // plan-ai-agent T1：诱饵 LLM 网关（AI Agent 自身配置的捕获面）
+        "llmapi" => "LLM API",
         other => other,
     }
 }
@@ -75,6 +84,8 @@ enum Tab {
     Events,
     Firewall,
     Honeypot,
+    /// AI 攻击面（plan-ai-agent T5）：蜜罐里捕获的 AI Agent 自身配置
+    AiAgent,
     Org,
     Ai,
     Review,
@@ -131,6 +142,12 @@ struct Cache {
     runs: Vec<AiRunRow>,
     feedback: Vec<aisafeguard_store::FpRow>,
     fed_panel: Option<crate::engine::FedPanel>,
+    /// AI Agent 捕获（plan-ai-agent T5）：与 2 秒刷新同节奏，页面/统计卡共用
+    llm_captures: Vec<LlmCaptureRow>,
+    /// 上一次取 AI 捕获的错误（None = 成功）。**必须保留 Result**：
+    /// `unwrap_or_default()` 把「读取失败」洗成「空列表」，页面就会用空态引导
+    /// 文案告诉用户「没被探测」——那是把故障说成安全（审查第 6 条）。
+    llm_captures_err: Option<String>,
 }
 
 pub struct AisafeApp {
@@ -165,6 +182,8 @@ pub struct AisafeApp {
     ai_paging: ai_tab::AiPaging,
     // 事件详情（0.5.6 F14）：选中事件的 id，详情面板从缓存按 id 取
     event_detail_id: Option<i64>,
+    // AI 攻击面（plan-ai-agent T5）：展开中的捕获（event_id；None = 收起）
+    ai_agent_detail: Option<i64>,
     // 设置草稿（None = 未编辑；进入设置页时从引擎取）
     settings_draft: Option<AppConfig>,
     // 设置子页（0.5.8 分页）
@@ -286,6 +305,8 @@ impl AisafeApp {
                 runs: Vec::new(),
                 feedback: Vec::new(),
                 fed_panel: None,
+                llm_captures: Vec::new(),
+                llm_captures_err: None,
             },
             cache_at: Instant::now() - Duration::from_secs(60),
             toast: None,
@@ -316,6 +337,7 @@ impl AisafeApp {
             ai_dismiss_fp: false,
             ai_paging: ai_tab::AiPaging::default(),
             event_detail_id: None,
+            ai_agent_detail: None,
             settings_draft: None,
             settings_page: SettingsPage::default(),
             settings_interval: String::new(),
@@ -372,6 +394,19 @@ impl AisafeApp {
             self.refresh_ai_proposals();
         }
         self.cache.runs = self.eng.list_ai_runs(8).unwrap_or_default();
+        // AI 攻击面（plan-ai-agent T5）：只在 AI 攻击面页轮询（同 T3d 提案门控）——
+        // 其他页面每 2 秒远程打一次 /api/ai-agents 纯属浪费；首次进入该页由
+        // 侧栏切换处立即补拉一次。
+        if self.tab == Tab::AiAgent {
+            match self.eng.list_llm_captures(AI_AGENT_LIST_LIMIT) {
+                Ok(rows) => {
+                    self.cache.llm_captures = rows;
+                    self.cache.llm_captures_err = None;
+                }
+                // 失败保留错误原文：页面渲染告警并隐藏空态引导，绝不假装「没被探测」
+                Err(e) => self.cache.llm_captures_err = Some(e.to_string()),
+            }
+        }
         self.cache.feedback = self.eng.list_feedback().unwrap_or_default();
         self.cache.fed_panel = self.eng.fed_panel().ok();
         if let Ok(cfg) = self.eng.config() {
@@ -451,6 +486,7 @@ impl AisafeApp {
                     (Tab::Events, t("≡  事件", "≡  Events")),
                     (Tab::Firewall, t("⛨  防火墙", "⛨  Firewall")),
                     (Tab::Honeypot, t("◉  蜜罐", "◉  Honeypot")),
+                    (Tab::AiAgent, t("◆  AI 攻击面", "◆  AI Attack Surface")),
                     (Tab::Org, t("⇄  组织", "⇄  Org")),
                     (Tab::Ai, t("✦  AI 助手", "✦  AI")),
                     (Tab::Review, t("☰  评审", "☰  Review")),
@@ -481,6 +517,16 @@ impl AisafeApp {
                             // 切到 AI 页立即拉一次提案（轮询只在 AI 页执行）
                             if tab == Tab::Ai && self.tab != Tab::Ai {
                                 self.refresh_ai_proposals();
+                            }
+                            // 切到 AI 攻击面页立即拉一次捕获（同上：轮询只在页内执行）
+                            if tab == Tab::AiAgent && self.tab != Tab::AiAgent {
+                                match self.eng.list_llm_captures(AI_AGENT_LIST_LIMIT) {
+                                    Ok(rows) => {
+                                        self.cache.llm_captures = rows;
+                                        self.cache.llm_captures_err = None;
+                                    }
+                                    Err(e) => self.cache.llm_captures_err = Some(e.to_string()),
+                                }
                             }
                             self.tab = tab;
                         }
@@ -607,6 +653,7 @@ impl eframe::App for AisafeApp {
                         Tab::Events => self.events_ui(ui),
                         Tab::Firewall => self.firewall_ui(ui),
                         Tab::Honeypot => self.honeypot_ui(ui),
+                        Tab::AiAgent => self.ai_agent_ui(ui),
                         Tab::Org => self.org_ui(ui),
                         Tab::Ai => self.ai_ui(ui),
                         Tab::Review => self.review_ui(ui),

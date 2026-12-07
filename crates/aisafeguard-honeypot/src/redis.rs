@@ -263,6 +263,7 @@ pub(crate) async fn redis_session(
         http_hint: None,
         interaction: if steps.is_empty() { None } else { Some(steps) },
         credentials,
+        llm_hint: None,
     })
 }
 

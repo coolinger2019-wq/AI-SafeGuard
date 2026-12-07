@@ -25,6 +25,34 @@ struct AppState {
 
 pub async fn serve(engine: Arc<EngineHandle>) {
     let port = engine.config().api.port;
+    let app = build_app(engine);
+
+    // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 分段长窗重试
+    // （重启太快时 API 旧连接同样会触 TIME_WAIT/孤儿态竞态）；错误信息保持原语义
+    match bind_tcp_listener_retried(SocketAddr::from(([127, 0, 0, 1], port)), None, "管理 API")
+        .await
+    {
+        Ok(listener) => {
+            tracing::info!("API 已监听 127.0.0.1:{port}");
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!("API 服务退出: {e}");
+            }
+        }
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                tracing::error!(
+                    "API 绑定 127.0.0.1:{port} 失败：端口已被占用——很可能另一个 AI-SafeGuard 实例正在运行（单机只应运行一个实例）"
+                );
+            } else {
+                tracing::error!("API 绑定 127.0.0.1:{port} 失败: {e}");
+            }
+        }
+    }
+}
+
+/// 组装路由（`serve` 与集成测试共用）。测试必须真走这张路由表：鉴权中间件、
+/// `Query` 提取、clamp 都在这一层，只调 handler 证明不了它们。
+fn build_app(engine: Arc<EngineHandle>) -> Router {
     let state = AppState { engine };
     // /api/* 走 Bearer 认证；静态控制台壳（F760）不设 token——页面本身无任何数据，
     // 登录在页面内完成，数据请求全部带 Bearer。仍只听回环，跨机只能走 SSH 隧道。
@@ -77,6 +105,7 @@ pub async fn serve(engine: Arc<EngineHandle>) {
             get(ai_key_present).post(ai_key_set).delete(ai_key_delete),
         )
         .route("/api/ai/runs", get(ai_runs))
+        .route("/api/ai-agents", get(ai_agents))
         .route("/api/ai/analyze", post(ai_analyze))
         .route("/api/ai/test", post(ai_test))
         .route("/api/suggestions", get(list_suggestions_api))
@@ -84,32 +113,10 @@ pub async fn serve(engine: Arc<EngineHandle>) {
         .route("/api/suggestions/{id}/edit", post(edit_suggestion_api))
         .route("/api/review/run", post(run_review_api))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
-    let app = Router::new()
+    Router::new()
         .route("/", get(web_console))
         .merge(api)
-        .with_state(state);
-
-    // 统一走 core::net 绑定面：Unix 下 SO_REUSEADDR + AddrInUse 分段长窗重试
-    // （重启太快时 API 旧连接同样会触 TIME_WAIT/孤儿态竞态）；错误信息保持原语义
-    match bind_tcp_listener_retried(SocketAddr::from(([127, 0, 0, 1], port)), None, "管理 API")
-        .await
-    {
-        Ok(listener) => {
-            tracing::info!("API 已监听 127.0.0.1:{port}");
-            if let Err(e) = axum::serve(listener, app).await {
-                tracing::error!("API 服务退出: {e}");
-            }
-        }
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::AddrInUse {
-                tracing::error!(
-                    "API 绑定 127.0.0.1:{port} 失败：端口已被占用——很可能另一个 AI-SafeGuard 实例正在运行（单机只应运行一个实例）"
-                );
-            } else {
-                tracing::error!("API 绑定 127.0.0.1:{port} 失败: {e}");
-            }
-        }
-    }
+        .with_state(state)
 }
 
 async fn auth(
@@ -1375,5 +1382,346 @@ async fn ai_runs(State(s): State<AppState>) -> Response {
     match s.engine.list_ai_runs(20) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiAgentsQuery {
+    limit: Option<u32>,
+}
+
+/// AI 攻击面取数的 limit 口径（缺省 200、上限 1000）。抽成纯函数：
+/// 路由测试与 handler 用同一处，别再让「clamp 到多少」散在两个数字上。
+fn ai_agents_limit(requested: Option<u32>) -> u32 {
+    requested.unwrap_or(200).min(1000)
+}
+
+/// GET /api/ai-agents（plan-ai-agent T5）：AI Agent 捕获列表（蜜罐里带 `llm_hint`
+/// 的命中），供远程控制台与脚本消费。
+///
+/// 红线 §1.2：响应只有 `key_masked`（`sk-pro…9f2c`）+ `key_sha256`（不可逆指纹），
+/// **绝不含明文 key，也不含 payload**——payload 里可能带攻击者回传的原文，
+/// 要看待证据走 /api/events（本地回环 + Bearer 同口径）。
+async fn ai_agents(State(s): State<AppState>, Query(q): Query<AiAgentsQuery>) -> Response {
+    let limit = ai_agents_limit(q.limit);
+    match s.engine.list_llm_captures(limit) {
+        Ok(rows) => Json(crate::engine::AiAgentsView::of(&rows)).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[cfg(test)]
+mod ai_agents_tests {
+    //! plan-ai-agent T5 验收：端点响应结构正确，且**响应体不含明文 key / payload**。
+    //! 走的是端点同一条数据路径（store 查询 → engine 映射 → AiAgentsView），
+    //! 只差 axum 的 State 包装——不起整个引擎（会真绑端口/起后台任务）。
+    use aisafeguard_core::event::{LlmHint, SecurityEvent};
+    use aisafeguard_store::Store;
+
+    fn temp_store(tag: &str) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("asg-aiagents-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let store = Store::open(&dir.join("t.db")).expect("临时库");
+        (dir, store)
+    }
+
+    fn hit(ts: i64, ip: &str, payload: String, hint: Option<LlmHint>) -> SecurityEvent {
+        SecurityEvent::HoneypotHit {
+            ts,
+            listener: "llmapi".into(),
+            kind: "llmapi".into(),
+            port: 4000,
+            remote_ip: ip.into(),
+            remote_port: 51000,
+            summary: "AI Agent 配置回传".into(),
+            payload,
+            http_hint: None,
+            interaction: None,
+            llm_hint: hint,
+        }
+    }
+
+    /// 端点响应：结构齐全 + 只有掩码/sha256，明文 key 与 payload 一个字都不能出现。
+    #[test]
+    fn endpoint_body_has_shape_and_no_plaintext_key() {
+        let (dir, store) = temp_store("body");
+        // 明文只允许存在于蜜罐 payload 证据里（红线 §1.2 的既定出口），端点不返回
+        let plaintext = "sk-proj-PLAINTEXT-must-never-ship-9f2c";
+        store
+            .insert_event(&hit(
+                1_700_000_000,
+                "203.0.113.7",
+                format!("{{\"api_key\":\"{plaintext}\"}}"),
+                Some(LlmHint {
+                    provider: Some("openai".into()),
+                    model: Some("gpt-4o".into()),
+                    base_url: Some("https://api.example.invalid/v1".into()),
+                    key_masked: Some("sk-pro…9f2c".into()),
+                    key_sha256: Some("c0ffee".repeat(10) + "abcd"),
+                    framework: Some("langchain".into()),
+                    user_agent: Some("openai-python/1.40".into()),
+                    capture_path: "/v1/chat/completions".into(),
+                }),
+            ))
+            .expect("落库带提示的捕获");
+        // 普通蜜罐命中（无提示）不得混进列表
+        store
+            .insert_event(&hit(
+                1_700_000_100,
+                "203.0.113.8",
+                "GET / HTTP/1.1".into(),
+                None,
+            ))
+            .expect("落库普通命中");
+
+        let rows = store.recent_llm_captures(50).expect("取捕获");
+        let view = crate::engine::AiAgentsView::of(&crate::engine::collect_llm_captures(rows, 50));
+
+        assert_eq!(view.window_total, 1, "只有带 llm_hint 的事件进列表");
+        assert_eq!(view.unique_keys, 1);
+        assert_eq!(view.captures.len(), 1);
+        let c = &view.captures[0];
+        assert_eq!(c.ts, 1_700_000_000);
+        assert_eq!(c.remote_ip, "203.0.113.7");
+        assert_eq!(c.listener, "llmapi");
+        assert_eq!(c.port, 4000, "本地端口来自行内 local_port");
+        assert_eq!(c.provider.as_deref(), Some("openai"));
+        assert_eq!(c.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(
+            c.base_url.as_deref(),
+            Some("https://api.example.invalid/v1")
+        );
+        assert_eq!(c.key_masked.as_deref(), Some("sk-pro…9f2c"));
+        assert_eq!(c.key_sha256.as_deref().map(str::len), Some(64));
+        assert_eq!(c.framework.as_deref(), Some("langchain"));
+        assert_eq!(c.user_agent.as_deref(), Some("openai-python/1.40"));
+        assert_eq!(c.capture_path, "/v1/chat/completions");
+
+        let body = serde_json::to_string(&view).expect("序列化响应");
+        // 结构：window_total / unique_keys / captures 齐备
+        assert!(body.contains("\"window_total\":1"), "{body}");
+        assert!(body.contains("\"unique_keys\":1"), "{body}");
+        assert!(body.contains("\"captures\":["), "{body}");
+        // 红线：明文 key 与 payload 均不得出现在响应体
+        assert!(!body.contains(plaintext), "响应体泄露明文 key: {body}");
+        assert!(!body.contains("\"payload\""), "端点不返回 payload: {body}");
+
+        // 字段白名单（第 10 条审查）：不是「碰巧没有 api_key 这个词」，而是
+        // 响应里**只允许**这些键——新增字段必须显式改这里，防未来手滑透传。
+        let v = serde_json::to_value(&view).expect("to_value");
+        let keys = |obj: &serde_json::Map<String, serde_json::Value>| {
+            let mut k: Vec<String> = obj.keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(
+            keys(v.as_object().expect("对象")),
+            vec![
+                "captures",
+                "frameworks",
+                "models",
+                "skipped",
+                "unique_keys",
+                "window_total",
+            ]
+        );
+        assert_eq!(
+            keys(v["captures"][0].as_object().expect("捕获对象")),
+            vec![
+                "base_url",
+                "capture_path",
+                "event_id",
+                "framework",
+                "key_masked",
+                "key_sha256",
+                "listener",
+                "model",
+                "port",
+                "provider",
+                "remote_ip",
+                "remote_port",
+                "ts",
+                "user_agent",
+            ],
+            "捕获行字段白名单（parse_error 为空时不序列化）"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// limit：端点取多少就只返回多少（store 侧 LIMIT + 映射侧截断双保险）。
+    #[test]
+    fn endpoint_limit_caps_captures() {
+        let (dir, store) = temp_store("limit");
+        for i in 0..5 {
+            store
+                .insert_event(&hit(
+                    1_700_000_000 + i,
+                    "203.0.113.7",
+                    String::new(),
+                    Some(LlmHint {
+                        provider: Some("openai".into()),
+                        model: Some(format!("gpt-4o-{i}")),
+                        base_url: None,
+                        key_masked: None,
+                        key_sha256: None,
+                        framework: None,
+                        user_agent: None,
+                        capture_path: "/v1/models".into(),
+                    }),
+                ))
+                .expect("落库");
+        }
+        let rows = store.recent_llm_captures(2).expect("取捕获");
+        let view = crate::engine::AiAgentsView::of(&crate::engine::collect_llm_captures(rows, 2));
+        assert_eq!(view.window_total, 2, "limit=2 只回 2 条");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// limit 口径：缺省 200、超上限 clamp 到 1000（不再是 handler 里一串裸数字）。
+    #[test]
+    fn limit_clamp_semantics() {
+        assert_eq!(super::ai_agents_limit(None), 200);
+        assert_eq!(super::ai_agents_limit(Some(5)), 5);
+        assert_eq!(super::ai_agents_limit(Some(99_999)), 1000);
+        assert_eq!(super::ai_agents_limit(Some(u32::MAX)), 1000);
+        // 0 保留原语义（显式要 0 条 = 空列表），不偷偷改成 1
+        assert_eq!(super::ai_agents_limit(Some(0)), 0);
+    }
+
+    // ---------- 真走 axum 路由的集成用例（审查第 10 条） ----------
+
+    /// 最小可用的 EngineHandle（蜜罐关闭、不绑端口；与 engine.rs 的测试同款）。
+    fn test_engine(
+        dir: &std::path::Path,
+        token: &str,
+    ) -> std::sync::Arc<crate::engine::EngineHandle> {
+        use aisafeguard_core::config::{AppConfig, HoneypotConfig};
+        use aisafeguard_core::event::EventBus;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::{Arc, Mutex, RwLock};
+
+        let bus = EventBus::new(16);
+        let store = Arc::new(Store::open(&dir.join("aisafeguard.db")).expect("临时库"));
+        Arc::new(crate::engine::EngineHandle {
+            cfg: RwLock::new(AppConfig::default()),
+            cfg_path: std::path::PathBuf::new(),
+            store,
+            bus: bus.clone(),
+            firewall: aisafeguard_firewall::create_backend(),
+            detect: Arc::new(aisafeguard_detect::FreqEngine::new()),
+            capture: Arc::new(crate::engine::CaptureState::default()),
+            rules: Arc::new(crate::engine::RulesState::default()),
+            xdp: None,
+            rt: tokio::runtime::Handle::current(),
+            started: std::time::Instant::now(),
+            ai_running: Arc::new(AtomicBool::new(false)),
+            bus_lag_total: AtomicU64::new(0),
+            honeypot: aisafeguard_honeypot::start(
+                &HoneypotConfig {
+                    enabled: false,
+                    listeners: Vec::new(),
+                    ..Default::default()
+                },
+                bus,
+                dir,
+            ),
+            local_accounts: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            credentials: Arc::new(
+                aisafeguard_store::CredentialStore::open(&dir.join("creds.db")).expect("凭证库"),
+            ),
+            credential_profile_cache: crate::engine::CredentialProfileCache::new("凭证观测画像"),
+            listener_stats_cache: crate::engine::ListenerStatsCache::new("listener 产出"),
+            corroboration: Arc::new(Mutex::new(
+                crate::corroboration::CorroborationEngine::default(),
+            )),
+            fed_stats: None,
+            token: token.to_string(),
+            version: "test",
+        })
+    }
+
+    /// 鉴权在中间件层、limit clamp 在 Query 提取 + handler 层：只调 handler
+    /// 证明不了这两件事，所以真起一个 epoll 上的 axum 服务打 HTTP。
+    #[tokio::test]
+    async fn route_enforces_bearer_and_window_counts() {
+        let dir = std::env::temp_dir().join(format!("asg-aiagents-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let engine = test_engine(&dir, "test-token");
+        for i in 0..3 {
+            engine
+                .store
+                .insert_event(&hit(
+                    1_700_000_000 + i,
+                    "203.0.113.7",
+                    String::new(),
+                    Some(LlmHint {
+                        provider: Some("openai".into()),
+                        model: Some("gpt-4o".into()),
+                        base_url: None,
+                        key_masked: Some("sk-pro…9f2c".into()),
+                        key_sha256: Some("ab".repeat(32)),
+                        framework: Some("langchain".into()),
+                        user_agent: None,
+                        capture_path: "/v1/chat/completions".into(),
+                    }),
+                ))
+                .expect("落库");
+        }
+
+        let app = super::build_app(engine);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定测试端口");
+        let addr = listener.local_addr().expect("测试地址");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/api/ai-agents");
+
+        // ① 无 Bearer → 中间件 401
+        let resp = http.get(&url).send().await.expect("请求");
+        assert_eq!(resp.status(), 401, "无 token 必须 401");
+        // ② 错 token → 401
+        let resp = http
+            .get(&url)
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .expect("请求");
+        assert_eq!(resp.status(), 401, "错 token 必须 401");
+        // ③ limit 非法 → Query 提取失败 400（不是 500，也不是静默取默认）
+        let resp = http
+            .get(format!("{url}?limit=abc"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("请求");
+        assert_eq!(resp.status(), 400, "limit 非整数必须 400");
+        // ④ 正常 + 超大 limit（被 clamp 到 1000，不报错）
+        let resp = http
+            .get(format!("{url}?limit=99999"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("请求");
+        assert_eq!(resp.status(), 200, "带正确 token 必须 200");
+        let body = resp.text().await.expect("body");
+        assert!(
+            body.contains("\"window_total\":3"),
+            "limit=99999 被 clamp 后仍返回全部 3 条: {body}"
+        );
+        let v: crate::engine::AiAgentsView = serde_json::from_str(&body).expect("响应可解析");
+        assert_eq!(v.captures.len(), 3);
+        assert_eq!(v.unique_keys, 1);
+        assert_eq!(v.models.get("gpt-4o"), Some(&3));
+        assert_eq!(v.frameworks.get("langchain"), Some(&3));
+        // 明文 key 绝不出现在线缆上
+        assert!(!body.contains("sk-live"), "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

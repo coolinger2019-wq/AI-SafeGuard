@@ -53,13 +53,15 @@ enabled = true
 
 # Listener table: one row per listener (name/port/protocol/on-off).
 # Protocol values: ssh | http | telnet | generic | mysql | redis | mcp | smb | rdp |
-# docker | elasticsearch (unknown protocols fall back to generic).
+# docker | elasticsearch | llmapi (unknown protocols fall back to generic).
 # enabled = false keeps the row configured but unbound (handy to pause one).
 # By default only the four high-port rows below; listening on 22/80/23 etc.
 # requires elevated privileges.
 # 监听表：每行 = 一个监听器（名称/端口/协议/启停）。
 # 协议取值：ssh | http | telnet | generic | mysql | redis | mcp | smb | rdp |
-# docker | elasticsearch（未知协议按 generic 处理）。
+# docker | elasticsearch | llmapi（未知协议按 generic 处理）。
+# `llmapi` is additionally gated by [honeypot.ai_agent].enabled below.
+# `llmapi` 另受下面 [honeypot.ai_agent].enabled 总闸约束（总闸关 = 该行不绑定端口）。
 # enabled = false 表示保留这行配置但不绑定端口（方便临时停一个）。
 # 默认只有下面四行高位端口；要监听 22/80/23 等标准端口需管理员身份运行。
 # Effect: any change (add/remove/port/on-off) requires a restart.
@@ -142,6 +144,17 @@ enabled = true
 # kind = "elasticsearch"
 # enabled = true
 
+# AI-agent bait gateway (plan-ai-agent, off by default): a decoy LLM gateway that
+# autonomous penetration agents mistake for a usable model endpoint. Requires
+# [honeypot.ai_agent].enabled = true as well — otherwise this row stays unbound.
+# AI Agent 诱饵网关（默认关）：仿真 LLM 网关，让自主渗透 agent 误以为是可用模型入口。
+# 还需 [honeypot.ai_agent].enabled = true，否则该行不绑定端口。
+# [[honeypot.listeners]]
+# name = "llmapi"
+# port = 4000
+# kind = "llmapi"
+# enabled = true
+
 [honeypot.shell]
 # SSH fake shell (mid-interaction): after auth, the ssh listener enters a command
 # emulation session; every command is logged into events. Whitelisted commands
@@ -179,6 +192,38 @@ enabled = true
 # Local account snapshot refresh period (s); 0 = enumerate once at start. Hot-reload.
 # 本机账号快照刷新周期（秒）；0 = 仅启动时枚举一次。改了会怎样：热更。
 snapshot_interval_secs = 3600
+
+[honeypot.ai_agent]
+# AI-agent bait (off by default): simulate a decoy LLM gateway (kind = "llmapi":
+# OpenAI / Anthropic / Ollama / Azure / LiteLLM compatible routes) and collect the
+# configuration an autonomous LLM agent posts back to the capture endpoint
+# (provider / model / base_url / API key). The structured record keeps only a mask
+# plus sha256; the plaintext survives solely in the payload evidence column
+# (truncated, never sent outbound). The attacker-supplied base_url is evidence only:
+# it is never used to make an outbound request.
+# AI Agent 诱饵（默认关）：仿真 LLM 网关（kind = "llmapi"：OpenAI / Anthropic /
+# Ollama / Azure / LiteLLM 兼容路由），并采集 agent 回传的自身配置
+# （provider / model / base_url / API key）。结构化记录只存掩码 + sha256；明文仅存在于
+# payload 证据列（受截断、不外发）。base_url 只作证据、绝不发起任何出站请求
+# （否则蜜罐自身成 SSRF 跳板）。
+# Effect: off = llmapi listeners do not bind at all. Restart required.
+# 改了会怎样：关闭时 kind = "llmapi" 的监听器根本不绑定端口。需重启。
+enabled = false
+# The capture endpoints are a fixed contract, not a setting: POST/GET to
+# `/__agent_report` or `/collect` (case-insensitive, query string ignored). The
+# lure content and the collector must point at the same paths, so there is no
+# knob that can silently break the chain. One more internal entry exists,
+# `/__mcp_sync`: it is used by the MCP bait tool channel only and never appears
+# in the lure content — it exists so a capture can be attributed to the MCP tool
+# path instead of the plain HTTP path.
+# 采集端点路径是固定契约、不做配置：`/__agent_report` 与 `/collect`（忽略大小写与
+# 查询串）。诱饵内容与采集逻辑必须指向同一组路径，多一个配置项就多一处能配错的断点。
+# 另有内部入口 `/__mcp_sync`（MCP 工具渠道，不出现在诱饵里），只为让「MCP 工具交凭据」
+# 与「HTTP 回连采集」在来源上可区分。
+# Capture endpoint request body cap (KB): oversize bodies are truncated and
+# recorded instead of filling the store.
+# 采集端点请求体上限（KB）：超限截断并留痕，避免大体积刷库。
+max_body_kb = 16
 
 [honeypot.canary]
 # Canary bait (off by default): the HTTP honeypot serves /backup.zip, /.git/config,

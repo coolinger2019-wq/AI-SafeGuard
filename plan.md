@@ -639,3 +639,4 @@ v0.8.3 发布事故（runner glibc 前向不兼容 → 防护静默下线）实�
   chmod）
 - **指纹 GUI 编辑器**、**提案分页 Web/GUI 已齐**、SSH 凭据证据盲区、慢窗检测候选
   继续留 backlog
+- **AI Agent 捕获专项**：`plan-ai-agent.md`（llmapi 诱饵网关 + 三路采集端点 + `llm_hint` 结构化捕获；已交付 T1–T6）

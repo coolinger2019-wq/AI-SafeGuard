@@ -27,7 +27,7 @@ fn block_port_of_summary(summary: &str) -> Option<u16> {
 
 /// events 表完整列清单（三处查询共用：recent_events / recent_honeypot_hits / verify_chain）。
 /// 新列追加在 tls_ja4 之后、prev_hash/hash 之前——链列永远最后两列。
-const EVENT_COLUMNS: &str = "id, ts, kind, listener, remote_ip, remote_port, summary, payload, http_hint, tls_fp, tls_ja4, rule_id, interaction, prev_hash, hash";
+const EVENT_COLUMNS: &str = "id, ts, kind, listener, remote_ip, remote_port, summary, payload, http_hint, tls_fp, tls_ja4, rule_id, interaction, llm_hint, local_port, prev_hash, hash";
 
 fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     Ok(EventRow {
@@ -44,9 +44,25 @@ fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         tls_ja4: r.get(10)?,
         rule_id: r.get(11)?,
         interaction: r.get(12)?,
-        prev_hash: r.get(13)?,
-        hash: r.get(14)?,
+        llm_hint: r.get(13)?,
+        local_port: r.get::<_, i64>(14)? as u16,
+        prev_hash: r.get(15)?,
+        hash: r.get(16)?,
     })
+}
+
+/// AI 攻击面取数 SQL（plan-ai-agent T5 审查 §4）：内层子查询只碰 partial index
+/// `idx_events_llm`（`ON events(id) WHERE llm_hint <> ''`），取最新的 n 个 id 后
+/// 再按 id 回表拿整行。外层的 `id IN (...)` 走主键，**不产生 TEMP B-TREE**
+/// ——旧的 `WHERE kind=... AND llm_hint<>'' ORDER BY id DESC LIMIT n` 会先把
+/// 命中的行全排一遍（13 万行实测 46ms + 临时 B 树），页面每 2 秒跑一次。
+/// `llm_hint` 只有蜜罐命中会写，所以不需要再带 `kind = 'honeypot_hit'`。
+fn llm_captures_sql() -> String {
+    format!(
+        "SELECT {EVENT_COLUMNS} FROM events WHERE id IN \
+         (SELECT id FROM events INDEXED BY idx_events_llm \
+          WHERE llm_hint <> '' ORDER BY id DESC LIMIT ?1) ORDER BY id DESC"
+    )
 }
 
 /// 事件链哈希：H(prev_hash | 规范化行)。规范化用 serde_json 默认的字典序键，
@@ -79,25 +95,33 @@ impl Store {
             listener,
             remote_ip,
             remote_port,
+            local_port,
             payload,
             http_hint,
             tls_fp,
             tls_ja4,
             rule_id,
             interaction,
+            llm_hint,
         ) = match ev {
+            // local_port 落真实监听端口（plan-ai-agent T5 修补）：历史上 UI 按
+            // listener 名从「当前配置」反查端口，改名/改端口后历史行就显示错值。
+            // 非蜜罐事件没有本地监听端口语义，写 0。
             SecurityEvent::HoneypotHit {
                 listener,
+                port,
                 remote_ip,
                 remote_port,
                 payload,
                 http_hint,
                 interaction,
+                llm_hint,
                 ..
             } => (
                 listener.clone(),
                 remote_ip.clone(),
                 *remote_port as i64,
+                *port as i64,
                 payload.clone(),
                 http_hint
                     .as_ref()
@@ -109,6 +133,10 @@ impl Store {
                 interaction
                     .as_ref()
                     .map(|steps| serde_json::to_string(steps).unwrap_or_default())
+                    .unwrap_or_default(),
+                llm_hint
+                    .as_ref()
+                    .map(|h| serde_json::to_string(h).unwrap_or_default())
                     .unwrap_or_default(),
             ),
             SecurityEvent::Detection {
@@ -122,6 +150,7 @@ impl Store {
                 String::new(),
                 src_ip.clone(),
                 0,
+                0,
                 String::new(),
                 http_hint
                     .as_ref()
@@ -131,11 +160,13 @@ impl Store {
                 tls_ja4.clone().unwrap_or_default(),
                 rule_id.clone().unwrap_or_default(),
                 String::new(),
+                String::new(),
             ),
             // 凭证采集（0.5.10 H200）：事件行只落用户名（payload 列），
             // pass_hash 刻意不出现在任何落库列——哈希只进独立凭证库
             SecurityEvent::CredentialObserved {
                 listener,
+                port,
                 remote_ip,
                 remote_port,
                 username,
@@ -144,7 +175,9 @@ impl Store {
                 listener.clone(),
                 remote_ip.clone(),
                 *remote_port as i64,
+                *port as i64,
                 username.clone(),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -155,6 +188,8 @@ impl Store {
                 String::new(),
                 String::new(),
                 0,
+                0,
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -194,9 +229,9 @@ impl Store {
         );
         let hash = chain_hash(&prev_hash, &canonical);
         conn.execute(
-            "INSERT INTO events (ts, kind, listener, remote_ip, remote_port, summary, payload, http_hint, tls_fp, tls_ja4, rule_id, interaction, prev_hash, hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![ts, kind, listener, remote_ip, remote_port, summary, payload, http_hint, tls_fp, tls_ja4, rule_id, interaction, prev_hash, hash],
+            "INSERT INTO events (ts, kind, listener, remote_ip, remote_port, local_port, summary, payload, http_hint, tls_fp, tls_ja4, rule_id, interaction, llm_hint, prev_hash, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![ts, kind, listener, remote_ip, remote_port, local_port, summary, payload, http_hint, tls_fp, tls_ja4, rule_id, interaction, llm_hint, prev_hash, hash],
         )
         .map_err(|e| Error::Store(e.to_string()))?;
         Ok(())
@@ -385,6 +420,24 @@ impl Store {
             .prepare(&format!(
                 "SELECT {EVENT_COLUMNS} FROM events WHERE kind = 'honeypot_hit' ORDER BY id DESC LIMIT ?1"
             ))
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit], event_row)
+            .map_err(|e| Error::Store(e.to_string()))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Store(e.to_string()))
+    }
+
+    /// AI Agent 捕获列表（plan-ai-agent T5）：只取带 `llm_hint` 的蜜罐命中，
+    /// 最新在前。SQL 侧就过滤掉无提示的事件——GUI/API 每 2 秒轮询，不该把
+    /// 整张 honeypot_hit 表搬出来再筛。`llm_hint` 列只含掩码 + sha256（红线 §1）。
+    ///
+    /// 查询形态见 [`llm_captures_sql`]：走 partial index `idx_events_llm`，
+    /// 无 TEMP B-TREE（13 万行实测从 46ms 降到亚毫秒级）。
+    pub fn recent_llm_captures(&self, limit: u32) -> Result<Vec<EventRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(&llm_captures_sql())
             .map_err(|e| Error::Store(e.to_string()))?;
         let rows = stmt
             .query_map(params![limit], event_row)
@@ -659,5 +712,164 @@ impl Store {
             .map_err(|e| Error::Store(e.to_string()))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| Error::Store(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! plan-ai-agent T5 审查 §4/§5 的 store 侧护栏：
+    //! ① AI 捕获查询必须走 partial index 且**不产生 TEMP B-TREE**；
+    //! ② 本地监听端口必须落库（不再按配置反查）；
+    //! ③ 后加证据列不参与哈希链（改写不断链——这正是要写在文档里的边界）。
+
+    use super::*;
+    use aisafeguard_core::event::LlmHint;
+
+    fn temp_store(tag: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("asg-store-ev-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        Store::open(&dir.join("t.db")).expect("临时库")
+    }
+
+    fn hit(port: u16, llm_hint: Option<LlmHint>) -> SecurityEvent {
+        SecurityEvent::HoneypotHit {
+            ts: aisafeguard_core::now_ts(),
+            listener: "llmapi".into(),
+            kind: "llmapi".into(),
+            port,
+            remote_ip: "203.0.113.7".into(),
+            remote_port: 51000,
+            summary: "AI Agent 配置回传".into(),
+            payload: "{}".into(),
+            http_hint: None,
+            interaction: None,
+            llm_hint,
+        }
+    }
+
+    fn hint(masked: &str) -> LlmHint {
+        LlmHint {
+            provider: Some("openai".into()),
+            model: Some("gpt-4o".into()),
+            base_url: None,
+            key_masked: Some(masked.into()),
+            key_sha256: Some("0f".repeat(32)),
+            framework: None,
+            user_agent: None,
+            capture_path: "/v1/chat/completions".into(),
+        }
+    }
+
+    fn index_exists(conn: &rusqlite::Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            params![name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            == 1
+    }
+
+    /// 查询计划必须落在 `idx_events_llm` 上，且没有 TEMP B-TREE。
+    /// 混入 200 条无 llm_hint 的普通命中——否则「选对索引」可能是运气。
+    #[test]
+    fn llm_captures_query_plan_uses_partial_index_without_temp_btree() {
+        let store = temp_store("llm-plan");
+        for _ in 0..200 {
+            store.insert_event(&hit(4000, None)).expect("普通命中");
+        }
+        for i in 0..5 {
+            store
+                .insert_event(&hit(4000, Some(hint(&format!("sk-pro…9f2{i}")))))
+                .expect("捕获");
+        }
+
+        // 注意：连接锁必须在这段花括号内释放——`Store` 用 std::Mutex（不可重入），
+        // 持锁期间再调任何 store 方法会自锁。
+        let (plan, has_index) = {
+            let conn = store.lock().expect("连接");
+            let plan: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {}", llm_captures_sql()))
+                    .expect("prepare EXPLAIN");
+                stmt.query_map(params![200u32], |r| r.get::<_, String>(3))
+                    .expect("query_map")
+                    .collect::<std::result::Result<_, _>>()
+                    .expect("收集计划")
+            };
+            (plan, index_exists(&conn, "idx_events_llm"))
+        };
+        assert!(has_index, "部分索引必须建出来");
+        // 计划原文打到测试输出（--nocapture 可直接贴进审查记录）
+        println!("EXPLAIN QUERY PLAN:\n{}", plan.join("\n"));
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("idx_events_llm"),
+            "必须命中部分索引: {joined}"
+        );
+        assert!(
+            !joined.to_uppercase().contains("TEMP B-TREE"),
+            "不得排序建临时树: {joined}"
+        );
+
+        // 语义不变：只有带提示的行、最新在前、limit 生效
+        let rows = store.recent_llm_captures(2).expect("取捕获");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.windows(2).all(|w| w[0].id > w[1].id), "id 降序");
+        assert!(rows.iter().all(|r| !r.llm_hint.is_empty()));
+    }
+
+    /// 本地监听端口落库：改名/改端口后历史行仍是当时的真实端口（不再反查配置）。
+    /// 旧行（本列引入前）读回 0，语义是「未知（旧记录）」。
+    #[test]
+    fn local_port_persisted_and_serialized() {
+        let store = temp_store("local-port");
+        store
+            .insert_event(&hit(4000, Some(hint("sk-pro…9f2c"))))
+            .expect("落库");
+        store.insert_event(&hit(4000, None)).expect("落库");
+        // 存量形态：直接把 local_port 抹成默认值（模拟该列引入前的行）
+        {
+            let conn = store.lock().expect("连接");
+            conn.execute("UPDATE events SET local_port = 0 WHERE llm_hint = ''", [])
+                .expect("模拟旧行");
+        }
+        let rows = store.recent_events(10, None).expect("读回");
+        let with_hint = rows
+            .iter()
+            .find(|r| !r.llm_hint.is_empty())
+            .expect("捕获行");
+        assert_eq!(with_hint.local_port, 4000, "端口来自事件本身");
+        let legacy = rows.iter().find(|r| r.llm_hint.is_empty()).expect("旧行");
+        assert_eq!(legacy.local_port, 0, "旧行 0 = 未知，不是端口 0");
+        // JSONL 导出口径（备份/导出）也带上该列
+        let json = serde_json::to_string(with_hint).expect("序列化");
+        assert!(json.contains("\"local_port\":4000"), "{json}");
+    }
+
+    /// 完整性边界：`llm_hint` / `local_port` 不在 canonical，可被原地改写而链校验
+    /// 仍通过——这就是必须写进 THREAT_MODEL 与 verify-log 输出的那句提示。
+    #[test]
+    fn off_chain_columns_are_not_detected_by_verify_chain() {
+        let store = temp_store("off-chain");
+        store
+            .insert_event(&hit(4000, Some(hint("sk-pro…9f2c"))))
+            .expect("落库");
+        assert!(store.verify_chain().expect("校验").ok);
+        {
+            let conn = store.lock().expect("连接");
+            conn.execute("UPDATE events SET llm_hint = '{}', local_port = 9999", [])
+                .expect("原地改写未入链列");
+        }
+        assert!(
+            store.verify_chain().expect("校验").ok,
+            "未入链列被改写不改变链校验结果（已知边界，非缺陷）"
+        );
+        assert!(
+            ChainReport::OFF_CHAIN_NOTE.contains("llm_hint")
+                && ChainReport::OFF_CHAIN_NOTE.contains("local_port"),
+            "提示必须点名这两列"
+        );
     }
 }

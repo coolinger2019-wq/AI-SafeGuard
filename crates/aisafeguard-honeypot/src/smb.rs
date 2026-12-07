@@ -481,6 +481,7 @@ pub(crate) async fn smb_session(
         http_hint: None,
         interaction: (!steps.is_empty()).then_some(steps),
         credentials: Vec::new(),
+        llm_hint: None,
     })
 }
 

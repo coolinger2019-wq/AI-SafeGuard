@@ -61,3 +61,50 @@
 | 架构与安全设计 | `docs/ARCHITECTURE.md` |
 | 采样捕获隐私红线与实机核对 | `docs/NGFW_EVOLUTION.md` §3、`docs/WINDOWS-CAPTURE-TESTING.md` §5 |
 | 第三方许可清单与审查（含 WinDivert LGPL） | `deny.toml`（allow 列表附理由）+ 本文档第二节 |
+| AI Agent 凭据的证据边界与出站脱敏 | 本文档第五节 + `aisafeguard-honeypot/src/llmapi.rs`、`app/src/forward.rs` |
+
+## 五、凭据证据与出站边界
+
+> 适用能力：蜜罐捕获 AI Agent 自身 LLM 配置（`[honeypot.ai_agent]`，plan-ai-agent）。
+> 这一节回答审计最关心的一件事：**第三方 API key 在本产品里存在哪、从哪流出、哪条边界是刻意留的**。
+
+### 5.1 本地存：两个泄露面，两种处理
+
+| 位置 | 内容 | 依据 / 约束 |
+|---|---|---|
+| 蜜罐会话 `payload` 证据列 | **请求体原文**（含 key 明文）；请求头只留**脱敏后**的形态 | 按 2026-10-20 取证裁决保留，与假 Shell 逐命令记录同一出口；受 `MAX_PAYLOAD` 截断，超限写 `[请求体超限截断]` 标记；仅本地库，**不外发**。头部载体（`Authorization` / `Proxy-Authorization` / `X-Registry-Auth`）按同一裁定由 `redact_credential_carriers` 把值整体替换为 `***`，故头部里的 key 只以掩码 + sha256 留存（结构化列），不留明文 |
+| `events.llm_hint` 结构化列 | `provider` / `model` / `base_url` / `framework` / `user_agent` / `capture_path` + **只有** `key_masked` + `key_sha256` | 掩码＝前 6 后 4（≤12 字符全掩码 `…`）；sha256 不可逆、仅用于跨事件关联；`base_url` 在**入库前**即洗掉 userinfo 与凭据类查询参数 |
+
+`base_url` 是攻击者可控输入，清洗发生在抽取阶段（`llmapi.rs` 的 `scrub_url`），不是展示阶段补的——`user:pass@host` 只留 host，`?api_key=/token=/secret=/password=` 一律替换为 `***`。它**永远不会被用于发起任何出站请求**（否则蜜罐自身成为 SSRF 跳板 / 钓鱼基础设施）。
+
+### 5.2 出站洗：三路都在序列化前做字段级脱敏
+
+| 通道 | 脱敏点 | 覆盖范围 |
+|---|---|---|
+| Webhook | `forward::event_for_outbound` 生成副本后再序列化 | `summary` / `payload` / `Detection.evidence` 的凭据值 → `掩码#sha256前缀`；`llm_hint.base_url` 再走 `scrub_url` |
+| syslog | `forward::syslog_line` 对 MSG 字段洗 | 只发 `summary`，同一套字段级脱敏 + 控制字符归空格 |
+| AI 分析上送 | `engine::prompt_events_json` 组装 prompt 前逐条洗 | 只上送 `ts` / `listener` / `remote_ip` / 洗过的 `summary` / 截断并洗过的 `payload`；**`llm_hint` 整列不上送**，脱敏规则与 webhook 共用 `redact_secret_fields` |
+
+关键点：**本地库保持原文，外发只发副本**——脱敏函数 `pub fn event_for_outbound(ev: &SecurityEvent) -> SecurityEvent` 先 `clone()` 再改，store 里的原文与哈希链不受影响。这条边界由单测钉住（`forward` 侧 `outbound_copy_is_redacted_but_local_store_keeps_plaintext`）。
+
+只洗结构化记录是不够的：MCP 幽灵工具的定罪串里带参数原文，`api_key` 会随 `Detection.evidence` 走 syslog/webhook 出去——所以 `Detection` 分支单独洗，且 mcp 侧先做一次字段级脱敏（`mcp::redact_secrets`）再拼证据串。
+
+### 5.3 明确取舍：`llm_hint` 不进哈希链 canonical
+
+`events` 表的哈希链只覆盖 `canonical_event` 的 12 列。`llm_hint` 与 `local_port` 是**未入链证据列**：就地改写它们**不会被 `verify-log` 检出**。
+
+这是负责人裁决（plan-ai-agent §D3）后的取舍，不是遗漏：入链就要升 chain v3，存量事件行的链会全部失效。代价被显式披露——`aisafeguard verify-log` 在打印「✓ 哈希链完整」之后固定追加 `ChainReport::OFF_CHAIN_NOTE`（「llm_hint / local_port 为未入链证据列（证据明细），被原地改写不会被本条校验检出」），否则「链完整」会被误读成「整行都没被动过」。
+
+**提示已覆盖两条路径**：`aisafeguard verify-log` 与 `aisafeguard restore` 的成功提示都固定追加同一句 `ChainReport::OFF_CHAIN_NOTE`（`app/src/main.rs` 与 `app/src/backup.rs`），不存在「恢复后没有提示」的缺口。要防这一类改写，用 `aisafeguard export-events` 导出留档并异地比对，别指望链。
+
+### 5.4 诱饵侧：内容 100% 合成，假凭据不可用
+
+- 诱饵配置文件（`.env` / `config.json` / `litellm.yaml` / `mcp.json` / `AGENTS.md`…）与 MCP 诱饵工具的返回值全部为合成内容，不含任何真实 key、真实内网地址、真实业务数据。
+- 假 key 固定形态 `sk-hny-<watermark>-not-a-real-key`（Anthropic 侧 `sk-ant-hny-…`）：前缀非合法 provider 形态、后缀固定拒绝，**不可用于任何真实 provider**。`<watermark>` 的溯源是**条件能力**：需 `[honeypot.canary].enabled=true`（且跨节点解码需相同密钥或拷贝密钥文件），此时可用 `canary-decode` 离线溯源到投放节点与时间；canary 关闭时该段是固定占位 `0000000000000000`，**不可溯源**——它只保证假 key 形态不合法、不可用，不提供归属信息。
+- 采集侧的 `plausible_key` 把这些假 key、未展开的 `$VAR` 字面量、`Authorization: Bearer`（只有方案没有凭据）一律排除，避免把自家诱饵回显记成「捕获到第三方凭据」而污染 critical 定级。
+
+### 5.5 与既有控制项的对应
+
+- **A.8.11 数据脱敏**：第五节即本能力的具体脱敏设计；出站洗与本地原文保留是两个明确的边界，不是遗漏。
+- **A.8.15 日志完整性**：`llm_hint` 未入链的事实已在 5.3 显式披露，CLI 每次校验都会打印边界提示。
+- **A.8.24 密码学**：key 的本地指纹是单次 SHA-256（关联用途），不做口令派生——它不是口令，不需要慢哈希；明文只作为一次性取证物存在 payload 列。

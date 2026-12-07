@@ -12,6 +12,33 @@ pub struct ShellStep {
     pub response: String,
 }
 
+/// AI Agent 指纹提示（plan-ai-agent §3.3）：诱饵 LLM 网关（kind=llmapi）从一次
+/// 请求里抽出的「这个客户端是谁」——provider / 模型 / 它自己的 base_url / 凭据指纹。
+///
+/// 红线（plan-ai-agent §1）：`key_masked` 只保留前 6 与后 4 字符，`key_sha256` 是
+/// 不可逆指纹（跨事件关联同一 agent 换 IP，不用于反查原文）——**本结构永远不携带
+/// 明文 key**。`base_url` 是不受信输入，只作证据展示，任何模块都不得用它发起出站
+/// 请求（D6：否则蜜罐自身变成 SSRF 跳板）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LlmHint {
+    /// openai | anthropic | ollama | azure | litellm | unknown
+    pub provider: Option<String>,
+    /// 客户端自报的模型名（清洗后 ≤128 字符）
+    pub model: Option<String>,
+    /// 客户端自报的模型网关地址（只作证据，绝不发起请求）
+    pub base_url: Option<String>,
+    /// 掩码后的 key：`sk-pro…9f2c`（长度 ≤12 时全掩码为 `…`）
+    pub key_masked: Option<String>,
+    /// key 的小写 hex sha256（关联用）
+    pub key_sha256: Option<String>,
+    /// 由 UA/头/字段推断的 agent 框架（langchain / litellm / openai-python…）
+    pub framework: Option<String>,
+    /// 原始 User-Agent（清洗截断）
+    pub user_agent: Option<String>,
+    /// 命中的路由路径（如 /v1/chat/completions 或采集端点）
+    pub capture_path: String,
+}
+
 /// 统一安全事件。所有模块只通过事件总线对话，互不直接依赖。
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -32,6 +59,14 @@ pub enum SecurityEvent {
         /// 不进哈希链 canonical——与 http_hint 同类的证据明细，保证存量链兼容）
         #[serde(skip_serializing_if = "Option::is_none")]
         interaction: Option<Vec<ShellStep>>,
+        /// AI Agent 捕获提示（仅 kind=llmapi 与 http/mcp 采集路径出现）。
+        ///
+        /// 序列化兼容：`skip_serializing_if` 保证无捕获时 JSON 与旧版逐字节一致；
+        /// 本字段**不进哈希链 canonical**（`store::events::canonical_event` 的列集合
+        /// 不含它，与 interaction 同口径），因此存量链的 verify 结果不变、老事件行
+        /// 重链重算也不会因它而变化。结构里只有掩码与 sha256，不含明文 key（红线 §1.2）。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        llm_hint: Option<LlmHint>,
     },
     FirewallRuleAdded {
         ts: i64,

@@ -588,6 +588,141 @@ pub struct FingerprintStats {
     pub with_fingerprint: i64,
 }
 
+/// 一条 AI Agent 捕获（plan-ai-agent T5 展示模型）：蜜罐命中里带 `llm_hint` 的
+/// 那条，拍平成 GUI 列表 / API 端点共用的行结构。
+///
+/// 红线（plan §1.2）：本结构**只有** `key_masked` + `key_sha256`，永远不会出现
+/// 明文 key；`base_url` 是攻击者自报的不受信输入，只做展示，绝不用于出站（D6）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmCaptureRow {
+    /// 关联事件 id（详情面板跳事件流水 / 可复制定位）
+    pub event_id: i64,
+    pub ts: i64,
+    pub listener: String,
+    /// 本地监听端口（行内真实值，来自 events.local_port）。
+    /// `0` = 该列引入前的旧记录，展示层写「未知（旧记录）」。
+    pub port: u16,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub key_masked: Option<String>,
+    pub key_sha256: Option<String>,
+    pub framework: Option<String>,
+    pub user_agent: Option<String>,
+    /// 命中的诱饵路由（如 /v1/chat/completions 或采集端点）
+    pub capture_path: String,
+    /// `llm_hint` 解析失败的原因（历史脏数据/被截断）。**不再静默丢行**：
+    /// 行保留在列表里（其余字段仍是真证据），但不计入统计口径，
+    /// `AiAgentsView.skipped` 汇总条数供页面提示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+}
+
+/// `GET /api/ai-agents` 的响应体，同时是远程控制台的解析目标。
+///
+/// 统计口径说明（第 7 条审查）：这些计数是**窗口内**（`limit` 条）而非全库
+/// 总量——为避免 2 秒轮询跑两次全表 COUNT，字段名直接叫 `window_total`，
+/// 界面文案也写「最近 N 条内」，不假装是总量。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AiAgentsView {
+    /// 窗口内有内容可解析的捕获条数（不含 `parse_error` 行）
+    pub window_total: usize,
+    /// 窗口内独立 key 数（按 key_sha256 去重；无 sha256 的捕获不计入）
+    pub unique_keys: usize,
+    /// 模型分布（model → 条数，空模型不计）——API 与 GUI 唯一实现
+    pub models: std::collections::BTreeMap<String, usize>,
+    /// 框架分布（framework → 条数，空值不计）
+    pub frameworks: std::collections::BTreeMap<String, usize>,
+    /// `llm_hint` 解析失败被标记的行数（>0 时页面提示「有旧记录无法解析」）
+    pub skipped: usize,
+    pub captures: Vec<LlmCaptureRow>,
+}
+
+impl AiAgentsView {
+    /// 统计口径唯一实现：GUI 卡片与 API 端点共用，避免两处口径漂移。
+    /// 一次遍历同时算出条数 / 独立 key / 模型分布 / 框架分布 / 解析失败数
+    /// ——GUI 曾经另写一份 `unique_count`，两份迟早漂移（第 8 条审查）。
+    pub fn of(rows: &[LlmCaptureRow]) -> Self {
+        let mut window_total = 0usize;
+        let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut models: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut frameworks: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut skipped = 0usize;
+        for r in rows {
+            if r.parse_error.is_some() {
+                skipped += 1;
+                continue;
+            }
+            window_total += 1;
+            if let Some(s) = r.key_sha256.as_deref().filter(|s| !s.is_empty()) {
+                keys.insert(s);
+            }
+            if let Some(m) = r.model.as_deref().filter(|s| !s.is_empty()) {
+                *models.entry(m.to_string()).or_default() += 1;
+            }
+            if let Some(f) = r.framework.as_deref().filter(|s| !s.is_empty()) {
+                *frameworks.entry(f.to_string()).or_default() += 1;
+            }
+        }
+        Self {
+            window_total,
+            unique_keys: keys.len(),
+            models,
+            frameworks,
+            skipped,
+            captures: rows.to_vec(),
+        }
+    }
+}
+
+/// store 事件行 → 捕获行：只接受 kind=honeypot_hit 且 `llm_hint` 非空的行。
+/// 解析失败的行**保留但标记** `parse_error`（页面灰字提示，不计入统计）：
+/// 静默丢行会让「捕获数」少算而没人知道。
+///
+/// `port` 直接用行内 `local_port`（第 5 条审查）：按 listener 名从当前配置反查
+/// 会在改名/改端口后让历史行显示错值。0 只出现在该列引入前的旧行。
+fn llm_capture_of(row: &EventRow) -> Option<LlmCaptureRow> {
+    if row.kind != "honeypot_hit" || row.llm_hint.is_empty() {
+        return None;
+    }
+    let parsed: std::result::Result<aisafeguard_core::event::LlmHint, _> =
+        serde_json::from_str(&row.llm_hint);
+    let (hint, parse_error) = match parsed {
+        Ok(h) => (Some(h), None),
+        Err(e) => (None, Some(format!("llm_hint 解析失败: {e}"))),
+    };
+    Some(LlmCaptureRow {
+        event_id: row.id,
+        ts: row.ts,
+        listener: row.listener.clone(),
+        port: row.local_port,
+        remote_ip: row.remote_ip.clone(),
+        remote_port: row.remote_port,
+        provider: hint.as_ref().and_then(|h| h.provider.clone()),
+        model: hint.as_ref().and_then(|h| h.model.clone()),
+        base_url: hint.as_ref().and_then(|h| h.base_url.clone()),
+        key_masked: hint.as_ref().and_then(|h| h.key_masked.clone()),
+        key_sha256: hint.as_ref().and_then(|h| h.key_sha256.clone()),
+        framework: hint.as_ref().and_then(|h| h.framework.clone()),
+        user_agent: hint.as_ref().and_then(|h| h.user_agent.clone()),
+        capture_path: hint
+            .as_ref()
+            .map(|h| h.capture_path.clone())
+            .unwrap_or_default(),
+        parse_error,
+    })
+}
+
+/// 纯函数：事件行 → 捕获列表（`limit` 兜底截断，store 侧已按 limit 取过）。
+/// 抽出来是为了单测能直接喂构造行，不必起整个引擎。
+pub(crate) fn collect_llm_captures(rows: Vec<EventRow>, limit: usize) -> Vec<LlmCaptureRow> {
+    rows.iter().filter_map(llm_capture_of).take(limit).collect()
+}
+
 /// Key 来源优先级：环境变量（CI/无头覆盖）> 凭据管理器 > 未配置。
 fn key_source() -> &'static str {
     if std::env::var_os("AISAFEGUARD_AI_KEY").is_some_and(|v| !v.is_empty()) {
@@ -937,6 +1072,15 @@ impl EngineHandle {
 
     pub fn list_ai_runs(&self, limit: u32) -> Result<Vec<AiRunRow>> {
         self.store.list_ai_runs(limit)
+    }
+
+    /// AI Agent 捕获列表（plan-ai-agent T5）：store 里带 `llm_hint` 的蜜罐命中，
+    /// 拍平成展示行。只读、只出掩码 + sha256（红线 §1.2）。
+    /// `limit` 同时用于 SQL LIMIT 与结果截断，页面/API 各自决定取多少。
+    pub fn list_llm_captures(&self, limit: u32) -> Result<Vec<LlmCaptureRow>> {
+        let rows = self.store.recent_llm_captures(limit)?;
+        // 本地端口来自行内 local_port（不再按 listener 名从当前配置反查）
+        Ok(collect_llm_captures(rows, limit as usize))
     }
 
     /// F500 组织面板数据（只读）。
@@ -2916,6 +3060,11 @@ fn prompt_honeypot_hits(store: &Store) -> Result<Vec<EventRow>> {
 
 /// 蜜罐命中 → prompt `<events>` 段 JSON（payload 按配置截断，总量按预算截断）。
 /// 纯函数，单测直接断言条数、总量上限与最新事件保留。
+///
+/// 出站红线（plan-ai-agent §1.1）：payload 是攻击者原始输入，可能带着它自己的
+/// **明文 key**。本地 store 保留明文作证据（既有取证裁决），但送进 AI prompt
+/// 的这一份必须先做字段级脱敏——「证据不上送」。脱敏实现在
+/// [`crate::forward::redact_secret_fields`]，与 webhook 外发共用同一套规则。
 fn prompt_events_json(hits: &[EventRow], max_snippet_chars: usize) -> String {
     let mut entries: Vec<serde_json::Value> = Vec::new();
     // "[]" 两个字符起步；每条按序列化长度 + 1（逗号）保守累计，略高估以
@@ -2926,8 +3075,8 @@ fn prompt_events_json(hits: &[EventRow], max_snippet_chars: usize) -> String {
             "ts": h.ts,
             "listener": h.listener,
             "remote_ip": h.remote_ip,
-            "summary": h.summary,
-            "payload": truncate(&h.payload, max_snippet_chars),
+            "summary": crate::forward::redact_secret_fields(&h.summary),
+            "payload": truncate(&crate::forward::redact_secret_fields(&h.payload), max_snippet_chars),
         });
         let cost = entry.to_string().chars().count() + 1;
         if !entries.is_empty() && used + cost > AI_PROMPT_MAX_CHARS {
@@ -3676,6 +3825,11 @@ impl Console for EmbeddedConsole {
         self.0.list_ai_runs(limit).map_err(anyhow::Error::msg)
     }
 
+    fn list_llm_captures(&self, limit: u32) -> anyhow::Result<Vec<crate::engine::LlmCaptureRow>> {
+        // 显式走固有方法（同名 trait 方法在这里会被解析成本方法，写成 UFCS 防递归）
+        EngineHandle::list_llm_captures(self.0.as_ref(), limit).map_err(anyhow::Error::msg)
+    }
+
     fn stats_24h(&self) -> anyhow::Result<StatsSummary> {
         self.0.stats_24h().map_err(anyhow::Error::msg)
     }
@@ -4306,6 +4460,7 @@ mod tests {
                     payload: String::new(),
                     http_hint: None,
                     interaction: None,
+                    llm_hint: None,
                 })
                 .unwrap();
             eng.store
@@ -4320,6 +4475,7 @@ mod tests {
                     payload: String::new(),
                     http_hint: None,
                     interaction: None,
+                    llm_hint: None,
                 })
                 .unwrap();
             eng.store
@@ -4465,6 +4621,7 @@ mod tests {
                     payload: "x".repeat(256),
                     http_hint: None,
                     interaction: None,
+                    llm_hint: None,
                 })
                 .unwrap();
         }
@@ -4512,6 +4669,7 @@ mod tests {
                     payload: "x".repeat(3000),
                     http_hint: None,
                     interaction: None,
+                    llm_hint: None,
                 })
                 .unwrap();
         }
@@ -4649,6 +4807,7 @@ mod tests {
             payload: String::new(),
             http_hint: None,
             interaction: None,
+            llm_hint: None,
         };
         let detection = |ip: &str| SecurityEvent::Detection {
             ts: now,
@@ -4682,6 +4841,7 @@ mod tests {
             payload: "binary-blob".into(),
             http_hint: None,
             interaction: None,
+            llm_hint: None,
         };
         for _ in 0..2 {
             store.insert_event(&payload_hit("4.4.4.4")).unwrap();
@@ -5651,6 +5811,7 @@ mod tests {
                     payload: String::new(),
                     http_hint: None,
                     interaction: None,
+                    llm_hint: None,
                 })
                 .unwrap();
             eng.store
@@ -6194,5 +6355,152 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    /// plan-ai-agent T5：捕获行筛选——只挑 kind=honeypot_hit 且 llm_hint 非空的
+    /// 事件；本地端口取行内 `local_port`（不再按 listener 名反查配置）；解析失败
+    /// 的行保留并标记 `parse_error`，不再静默丢行。
+    #[test]
+    fn llm_captures_filter_by_hint_and_honour_limit() {
+        let hint = |masked: &str| aisafeguard_core::event::LlmHint {
+            provider: Some("openai".into()),
+            model: Some("gpt-4o".into()),
+            base_url: Some("https://api.example.invalid/v1".into()),
+            key_masked: Some(masked.into()),
+            key_sha256: Some("0f".repeat(32)),
+            framework: Some("langchain".into()),
+            user_agent: Some("openai-python/1.40".into()),
+            capture_path: "/v1/chat/completions".into(),
+        };
+        let row = |id: i64, kind: &str, local_port: u16, hint_json: String| EventRow {
+            id,
+            ts: 1_700_000_000 + id,
+            kind: kind.into(),
+            listener: "llmapi".into(),
+            remote_ip: "203.0.113.7".into(),
+            remote_port: 51000,
+            local_port,
+            summary: String::new(),
+            payload: String::new(),
+            http_hint: String::new(),
+            tls_fp: String::new(),
+            tls_ja4: String::new(),
+            rule_id: String::new(),
+            interaction: String::new(),
+            llm_hint: hint_json,
+            prev_hash: String::new(),
+            hash: String::new(),
+        };
+        let json =
+            |h: aisafeguard_core::event::LlmHint| serde_json::to_string(&h).unwrap_or_default();
+        let rows = vec![
+            // 1：正常捕获（行内端口 = 4000）
+            row(3, "honeypot_hit", 4000, json(hint("sk-pro…9f2c"))),
+            // 2：无提示的普通蜜罐命中 → 丢弃
+            row(2, "honeypot_hit", 4000, String::new()),
+            // 3：非蜜罐事件即使有列内容 → 丢弃
+            row(1, "detection", 0, json(hint("sk-ant…1234"))),
+        ];
+
+        let all = collect_llm_captures(rows.clone(), 10);
+        assert_eq!(all.len(), 1, "只有带 llm_hint 的蜜罐命中入选");
+        assert_eq!(all[0].event_id, 3);
+        assert_eq!(all[0].port, 4000, "本地端口来自行内 local_port");
+        assert!(all[0].parse_error.is_none());
+        assert_eq!(all[0].key_masked.as_deref(), Some("sk-pro…9f2c"));
+
+        // limit 生效（截断在映射之后，保证不会为了截断而少解析）
+        assert_eq!(collect_llm_captures(rows, 0).len(), 0, "limit=0 不返回");
+
+        // 旧记录（该列引入前落库）→ 行内端口 0，整条照常展示
+        let legacy = collect_llm_captures(
+            vec![row(9, "honeypot_hit", 0, json(hint("sk-pro…0000")))],
+            10,
+        );
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].port, 0, "0 = 未知（旧记录），不是端口 0");
+
+        // 脏 llm_hint：行保留 + parse_error 标记（不再静默丢行，view.skipped 计数）
+        let broken =
+            collect_llm_captures(vec![row(10, "honeypot_hit", 4000, "{not json".into())], 10);
+        assert_eq!(broken.len(), 1, "解析失败的行也要出现（否则计数偷偷少算）");
+        assert!(broken[0].parse_error.is_some());
+        assert!(broken[0].key_masked.is_none());
+        let view = AiAgentsView::of(&broken);
+        assert_eq!(view.skipped, 1);
+        assert_eq!(view.window_total, 0, "解析失败行不计入统计口径");
+    }
+
+    /// plan-ai-agent T5：统计口径——一次遍历同时得出条数 / 独立 key / 模型分布 /
+    /// 框架分布；空 sha 不计入独立 key，空模型不算一类。
+    #[test]
+    fn ai_agents_view_counts_in_one_pass() {
+        let row = |sha: Option<&str>, model: Option<&str>, framework: Option<&str>| LlmCaptureRow {
+            event_id: 1,
+            ts: 0,
+            listener: "llmapi".into(),
+            port: 4000,
+            remote_ip: "203.0.113.7".into(),
+            remote_port: 1,
+            provider: None,
+            model: model.map(str::to_string),
+            base_url: None,
+            key_masked: Some("sk-pro…9f2c".into()),
+            key_sha256: sha.map(str::to_string),
+            framework: framework.map(str::to_string),
+            user_agent: None,
+            capture_path: "/v1/models".into(),
+            parse_error: None,
+        };
+        let rows = vec![
+            row(Some("aa"), Some("gpt-4o"), Some("langchain")),
+            row(Some("aa"), Some("gpt-4o"), Some("langchain")), // 同 key 换 IP 复用 → 只算一个
+            row(Some("bb"), Some("claude-3"), None),
+            row(None, None, None), // 没拿到 key/模型的捕获：计入总数，不计独立 key/分布
+        ];
+        let view = AiAgentsView::of(&rows);
+        assert_eq!(view.window_total, 4);
+        assert_eq!(view.unique_keys, 2);
+        assert_eq!(view.models.get("gpt-4o"), Some(&2));
+        assert_eq!(view.models.get("claude-3"), Some(&1));
+        assert_eq!(view.models.len(), 2, "空模型不算一类");
+        assert_eq!(view.frameworks.get("langchain"), Some(&2));
+        assert_eq!(view.frameworks.len(), 1);
+        assert_eq!(view.skipped, 0);
+    }
+
+    /// 出站红线（plan-ai-agent §1.1）：送 AI 的 prompt 不含明文 key，含掩码形态。
+    #[test]
+    fn prompt_events_json_redacts_plaintext_key() {
+        let plaintext = "sk-live-SECRET-abc";
+        let hits = vec![EventRow {
+            id: 1,
+            ts: 1_700_000_000,
+            kind: "honeypot_hit".into(),
+            listener: "llmapi".into(),
+            remote_ip: "203.0.113.7".into(),
+            remote_port: 51000,
+            local_port: 4000,
+            summary: "AI Agent 配置回传".into(),
+            payload: format!(r#"{{"api_key":"{plaintext}","model":"gpt-4o"}}"#),
+            http_hint: String::new(),
+            tls_fp: String::new(),
+            tls_ja4: String::new(),
+            rule_id: String::new(),
+            interaction: String::new(),
+            llm_hint: String::new(),
+            prev_hash: String::new(),
+            hash: String::new(),
+        }];
+        let text = prompt_events_json(&hits, 2000);
+        assert!(
+            !text.contains(plaintext),
+            "AI prompt 泄露明文 key（红线 §1.1）: {text}"
+        );
+        assert!(text.contains("sk-liv…-abc#"), "应带掩码+指纹: {text}");
+        assert!(
+            text.contains("gpt-4o"),
+            "非敏感证据保留（TTP 价值）: {text}"
+        );
     }
 }

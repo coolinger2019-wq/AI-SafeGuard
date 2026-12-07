@@ -343,6 +343,7 @@ pub(crate) async fn rdp_session(
             http_hint: None,
             interaction: None,
             credentials: Vec::new(),
+            llm_hint: None,
         });
     }
     let mut pdu = vec![0u8; len - 4];
@@ -410,6 +411,7 @@ pub(crate) async fn rdp_session(
         http_hint: None,
         interaction: Some(interaction),
         credentials: Vec::new(),
+        llm_hint: None,
     })
 }
 
@@ -442,6 +444,7 @@ async fn nla_phase(
                 http_hint: None,
                 interaction: Some(interaction),
                 credentials: Vec::new(),
+                llm_hint: None,
             });
         }
     };
@@ -517,6 +520,7 @@ async fn nla_phase(
         http_hint: None,
         interaction: Some(interaction),
         credentials,
+        llm_hint: None,
     })
 }
 

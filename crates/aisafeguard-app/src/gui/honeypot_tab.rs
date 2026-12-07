@@ -38,6 +38,7 @@ enum ListenerAction {
 const KIND_DEFAULT_PORT: [u16; LISTENER_KINDS.len()] = [
     2222, 8081, 2323, 1337, 3307, 6379, // ssh / http / telnet / generic / mysql / redis
     8008, 4450, 3390, 2376, 9201, // mcp / smb / rdp / docker / elasticsearch
+    4000, // llmapi（诱饵 LLM 网关：仿真 OpenAI/Anthropic/Ollama/LiteLLM 兼容端点）
 ];
 
 impl AisafeApp {
@@ -797,6 +798,11 @@ fn kind_pitch(kind: &str) -> &'static str {
         "redis" => t(
             "Redis 蜜罐：抓未授权访问与写命令",
             "Fake Redis: unauth access & write commands",
+        ),
+        // plan-ai-agent T1/T5：captured 的 key 只留掩码 + sha256，见「AI 攻击面」页
+        "llmapi" => t(
+            "诱饵 LLM 网关：仿真 OpenAI/Anthropic/Ollama 兼容端点，抓 AI Agent 自带的模型名/key/框架",
+            "Decoy LLM gateway: mimics OpenAI/Anthropic/Ollama endpoints to capture the agent's own model/key/framework",
         ),
         _ => "",
     }

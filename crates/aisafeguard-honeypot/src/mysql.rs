@@ -333,6 +333,7 @@ pub(crate) async fn mysql_session(
         http_hint: None,
         interaction: if steps.is_empty() { None } else { Some(steps) },
         credentials,
+        llm_hint: None,
     })
 }
 
@@ -343,6 +344,7 @@ fn empty_outcome(summary: &str) -> SessionOutcome {
         http_hint: None,
         interaction: None,
         credentials: Vec::new(),
+        llm_hint: None,
     }
 }
 

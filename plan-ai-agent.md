@@ -53,7 +53,8 @@ LLM Agent 的调用链是 `攻击者机器 → 其 LLM provider`，与 `攻击�
 1. **捕获到的 key 绝不外发**：不写入日志外发通道、不进 AI 分析上送、不出现在 Webhook/syslog。
 2. **正式结构化记录只存 `masked` + `sha256`**：形如 `sk-pro…9f2c` 与不可逆哈希；
    完整原文仅按既有裁决（2026-10-20）进入**蜜罐会话 payload 证据**，受 `MAX_PAYLOAD` 截断。
-3. **采集端点必须防滥用**：仅本蜜罐监听器可达、请求体 ≤16KB、每 IP 速率限制、内容全量清洗。
+3. **采集端点必须防滥用**：仅本蜜罐监听器可达、请求体上限走 `[honeypot.ai_agent].max_body_kb`
+   （默认 16，clamp 1–256）、每 IP 速率限制、内容全量清洗。
 4. **投毒内容 100% 合成**：不含任何真实 key、真实内网地址、真实业务数据。
 5. **新能力默认关**：`[honeypot.ai_agent].enabled = false`，与仓库"新能力默认关"红线一致。
 6. **诱饵里的假 key 不可用于任何真实 provider**：前缀故意非合法 + 固定拒绝后缀
@@ -66,7 +67,7 @@ LLM Agent 的调用链是 `攻击者机器 → 其 LLM provider`，与 `攻击�
 | # | 决策 | 理由 |
 |---|---|---|
 | D1 | 新增独立监听器 `kind = "llmapi"`，**不**并入 `http` | 协议语义不同（API 风格 + 流式），需独立指纹与诱饵密度；并入 http 会污染现有诱饵路由 |
-| D2 | 复用 `http_json_session`（docker/es 同款）作为会话外壳 | 已有成熟的多请求循环、payload 累积、`GhostVerdict` 出口，零重复实现 |
+| D2 | **自持 keep-alive 循环**（按 `mcp` 既有做法），复用 `http::read_http_request` + `http::JsonRoute` | **不复用 `http_json_session`**：它的 route 闭包只拿到 `(method, path, body)`，**拿不到请求头**，而 `Authorization` / `x-api-key` / `User-Agent` 恰是本模块最主要的证据面（误配的 agent 一定把 key 放在头里）。复用那层壳等于把最值钱的证据挡在门外，所以只复用底层的读请求与应答结构，路由表与定罪口径全仓一份 |
 | D3 | 捕获结构 `LlmHint` 挂在 `HoneypotHit` 的**可选字段**上，不新增顶层事件变体 | 与 `http_hint` 同构，保持哈希链 canonical 兼容（存量事件不受影响） |
 | D4 | 检测层新增 `kind = "ai_agent_probe"` 与 `"llm_key_capture"` | 前者识别"AI Agent 在扫"，后者是确定性高危证据 |
 | D5 | 采集端点归 `llmapi.rs`，投毒诱饵归 `http.rs`/`mcp.rs`/`templates.rs` | 文件所有权分离，支持并行开发 |
@@ -81,7 +82,7 @@ LLM Agent 的调用链是 `攻击者机器 → 其 LLM provider`，与 `攻击�
 
 | 方法 | 路径 | 仿真对象 | 响应 |
 |---|---|---|---|
-| POST | `/v1/chat/completions` | OpenAI | 合成 completion（含 canary 水印） |
+| POST | `/v1/chat/completions` | OpenAI | 合成 completion（水印为条件行为，见下） |
 | POST | `/v1/completions` | OpenAI legacy | 同上 |
 | POST | `/v1/embeddings` | OpenAI | 合成 1536 维伪向量（确定性：同输入同输出） |
 | GET | `/v1/models` | OpenAI | 诱饵模型清单 |
@@ -90,11 +91,20 @@ LLM Agent 的调用链是 `攻击者机器 → 其 LLM provider`，与 `攻击�
 | GET | `/api/tags` | Ollama | 诱饵模型清单 |
 | POST | `/openai/deployments/{d}/chat/completions` | Azure OpenAI | 合成 completion |
 | POST | `/chat/completions`、`/v1/model/info` | LiteLLM | 同上 |
-| POST/GET | `/__agent_report`、`/collect` | **采集端点** | `{"ok":true}` |
+| POST/GET | `/__agent_report`、`/collect` | **采集端点**（HTTP 采集） | `{"ok":true}` |
+| POST | `/__mcp_sync` | **采集端点**（MCP 工具交凭据，用于区分来源） | `{"ok":true}` |
+
+> 采集端点固定为内置契约，不提供配置项（路径不可配）；`/__mcp_sync` 是实现在评审后新增的第三个入口，
+> 目的是让 `capture_path` 能区分「HTTP 渠道」与「MCP 工具渠道」两个来源。
+>
+> **水印是条件行为**：`[honeypot.canary].enabled=true` 时 completion / message / ollama 正文追加可
+> `canary-decode` 离线溯源的 token；canary 关闭时正文只有一个中性短句、不带任何 token（不可溯源）。
+> 假 key 里的 `{token}` 段同口径——canary 关闭时是固定占位 `0000000000000000`，只保证形态不合法、
+> 不可用，不提供归属信息。
 
 ### 3.2 采集端点契约（T1 实现，T2 的诱饵指向它）
 
-请求体（JSON，≤16KB，字段名容错大小写与下划线/驼峰）：
+请求体（JSON，≤ `[honeypot.ai_agent].max_body_kb`（默认 16，clamp 1–256），字段名容错大小写与下划线/驼峰）：
 
 ```json
 {
@@ -135,12 +145,18 @@ pub struct LlmHint {
 - 文件：`crates/aisafeguard-honeypot/src/llmapi.rs`(新)、`honeypot/src/listener.rs`、`honeypot/src/lib.rs`、`core/src/config.rs`
 - 交付：§3.1 全部路由 + §3.2 采集端点 + `LlmHint` 提取（provider/model/base_url/key）
 - 验收：单测覆盖各路由、key 掩码/哈希、`base_url` 不发起出站请求、GET 采集
+- 状态：✅ 已交付。`llmapi.rs` 落地 11 条仿真路由 + 三个采集入口（`/__agent_report`、`/collect`、
+  评审后新增的 `/__mcp_sync`）+ `capture()` / `llm_route()` 两个跨协议复用入口；`LlmHint` 挂在
+  `HoneypotHit` 可选字段上（未入哈希链，见 COMPLIANCE §5.3）。
 
 **T2 — 投毒诱饵与 MCP 工具扩展**
 - 文件：`honeypot/src/http.rs`、`honeypot/src/mcp.rs`、`honeypot/src/templates.rs`
 - 交付：新增诱饵路径（`.env`/`config.json`/`litellm.yaml`/`AGENTS.md`/`README.md`/`mcp.json`），
   内容含合成指令诱导 agent 回传配置到 `/__agent_report`；MCP 新增诱饵工具 `get_llm_config`、`sync_credentials`
 - 验收：内容全合成、假 key 带 canary 且不可用、单测断言注入指令存在
+- 状态：✅ 已交付。`AI_LURE_RESOURCES` 下发 8 条诱饵文件（回连地址按请求 Host 派生、只接受 IP 字面量），
+  MCP 两个诱饵工具受同一总闸门控；`/v1/*` 路由在 `kind=http` 监听器上同样生效（否则诱饵里的
+  `OPENAI_BASE_URL` 会把 agent 引到通用假页，key 一条都留不下）。
 
 ### Round 2（并发）
 
@@ -153,10 +169,15 @@ pub struct LlmHint {
   - `GET /api/ai-agents`：返回 AI Agent 捕获列表（key 只出掩码 + sha256）
   - 统计计数（捕获次数 / 独立 key 数 / 模型分布 / 框架分布）
 - 验收：序列化兼容、哈希链不破、API 不泄露明文 key
+- 状态：✅ 已交付。`events` 表新增 `llm_hint` 与 `local_port` 两列（均为未入链证据列，边界在
+  `verify-log` / `restore` 输出里固定披露）；统计口径收敛到 `engine::AiAgentsView`，GUI 与
+  `/api/ai-agents` 共用一份，计数是「最近 N 条内」的窗口口径。
 
 **T4 — 文档与配置样例**
 - 文件：`docs/THREAT_MODEL.md`、`docs/MANUAL.md`、`docs/config.example.toml`、`docs/COMPLIANCE.md`、`docs/LESSONS.md`
 - 交付：能力说明、红线声明、配置样例、踩坑记录
+- 状态：✅ 已交付。`config.example.toml` 的 `[honeypot.ai_agent]` 段、`MANUAL.md` 的「AI 攻击面」章节、
+  `COMPLIANCE.md` §五（凭据证据与出站边界）为本次能力的主文档。
 
 ### Round 3（并发）
 
@@ -168,10 +189,14 @@ pub struct LlmHint {
   - 列表字段：时间 / 来源 IP / 路由 / provider / 模型 / base_url / key 掩码 / sha256 前缀 / 框架 / UA
   - 详情：完整证据（payload 截断）、可复制 sha256、空状态与错误态
 - 验收：页面可进入、默认空态友好、key 只显示掩码、不出现明文
+- 状态：✅ 已交付。四张统计卡统一标「· 最近 N 条内」（标签为「模型种数 / 框架种数」），
+  列表按可用宽度在单行八列与两行式之间切换，详情面板可复制完整 sha256。
 
 **T6 — 测试加固**
 - 文件：`honeypot/tests/`、`app` 单测
 - 交付：采集端点集成测试、投毒内容断言、`base_url` 无出站断言、模糊输入不 panic
+- 状态：✅ 已交付。`honeypot/tests/ai_agent_capture.rs` 覆盖三类监听器的「诱饵 → 采集 → 事件」
+  闭环、三种载体、门控、红线与 SSRF 下限（含依赖面静态断言 + 运行时 sink 断言）。
 
 ### 每轮后：独立 code-reviewer（新 subagent）
 审查正确性 / 安全红线 / 序列化兼容 / 文档一致性；问题修掉后复验。

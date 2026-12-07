@@ -41,6 +41,9 @@ pub trait Console: Send + Sync {
         limit: u32,
     ) -> anyhow::Result<Vec<ProposalRow>>;
     fn list_ai_runs(&self, limit: u32) -> anyhow::Result<Vec<AiRunRow>>;
+    /// AI Agent 捕获列表（plan-ai-agent T5）：蜜罐里带 `llm_hint` 的命中，
+    /// 只含 key 掩码 + sha256。内嵌走本机 store，远程走 /api/ai-agents。
+    fn list_llm_captures(&self, limit: u32) -> anyhow::Result<Vec<crate::engine::LlmCaptureRow>>;
     fn stats_24h(&self) -> anyhow::Result<StatsSummary>;
     /// 一键清空 XDP map（0.5.1 G3，仅 Linux 快速层已附加时有意义）
     fn clear_xdp_map(&self) -> anyhow::Result<()> {

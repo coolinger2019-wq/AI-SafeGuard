@@ -110,6 +110,8 @@ pub struct HoneypotConfig {
     pub shell: ShellConfig,
     /// 凭证采集与本地喷洒检测（0.5.10 H200）
     pub credentials: CredentialConfig,
+    /// AI Agent 诱饵 LLM 网关与配置采集（plan-ai-agent T1）：默认关
+    pub ai_agent: AiAgentConfig,
     /// 蜜饵 canary（0.5.10 H210）：默认关，显式开启
     pub canary: CanaryConfig,
     /// 蜜罐模板（0.5.11 H300）：默认关，显式开启
@@ -227,6 +229,34 @@ impl Default for CredentialConfig {
     }
 }
 
+/// AI Agent 诱饵（plan-ai-agent）：仿真 LLM 网关（kind=`llmapi`）+ 配置采集端点。
+/// 动机：LLM 驱动的自主渗透 agent 调用的是它自己的 provider，那条链路不经过目标侧；
+/// 只有当 agent 把本蜜罐误当作可用模型网关（或按诱饵配置回传自身配置）时，
+/// key / model / base_url 才会进入蜜罐视野——这是**诱导型捕获**，不是拦截。
+///
+/// 采集端点路径是**固定契约**（`/__agent_report` 与 `/collect`，忽略大小写与查询串），
+/// 不做配置层：诱饵内容（T2）与采集逻辑（T1）必须指向同一组路径，多一个配置项就多
+/// 一处能配错的断点。另有内部入口 `/__mcp_sync`（MCP 工具渠道，不出现在诱饵里），
+/// 只为让「MCP 工具交凭据」与「HTTP 回连采集」在 `capture_path` 上可区分。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiAgentConfig {
+    /// 默认 false：新能力默认关。关闭时 kind=llmapi 的监听器不绑定端口
+    /// （等价显式 disabled），避免升级后意外多开一个对外仿真面。
+    pub enabled: bool,
+    /// 采集端点请求体上限（KB）：超限截断并留痕，防大体积刷库（红线 §1.3）
+    pub max_body_kb: usize,
+}
+
+impl Default for AiAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_body_kb: 16,
+        }
+    }
+}
+
 /// 假 Shell 会话参数（0.5.9 H104）：开启后 ssh 监听器认证后进入命令仿真会话
 /// （白名单制，实现在 aisafeguard-honeypot::shell）。行为固定于启动 → 需重启。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +302,7 @@ impl Default for HoneypotConfig {
             enabled: true,
             shell: ShellConfig::default(),
             credentials: CredentialConfig::default(),
+            ai_agent: AiAgentConfig::default(),
             canary: CanaryConfig::default(),
             templates: TemplatesConfig::default(),
             fingerprint: FingerprintConfig::default(),
@@ -330,7 +361,10 @@ impl HoneypotConfig {
     }
 }
 
-/// kind 取值：ssh | http | telnet | generic | mysql | redis（未知 kind 按 generic 处理）
+/// kind 取值：ssh | http | telnet | generic | mysql | redis | docker |
+/// elasticsearch | mcp | rdp | smb | llmapi（未知 kind 按 generic 处理）。
+/// `llmapi`（AI Agent 诱饵 LLM 网关）另受 [honeypot.ai_agent].enabled 总闸约束：
+/// 总闸关闭时该行不绑定端口（见 aisafeguard-honeypot::listener）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerConfig {
@@ -1015,7 +1049,8 @@ impl AppConfig {
     ///   [syslog] / [notify] / [exposure] 全部、[ai] 全部、
     ///   [intel]、[fed] 运行期参数（interval_secs）
     /// - **需重启**：蜜罐监听列表与开关、假 Shell 配置（端口绑定与会话语义
-    ///   固定于启动）、API 端口/开关、
+    ///   固定于启动）、AI Agent 诱饵（[honeypot.ai_agent]：llmapi 仿真面与采集
+    ///   端点路径固定于启动）、API 端口/开关、
     ///   捕获开关与模式（后端过滤语义固定于附加时）、XDP 网卡与模式、
     ///   fed 角色与证书材料、[general].data_dir
     pub fn restart_required(old: &AppConfig, new: &AppConfig) -> Vec<&'static str> {
@@ -1024,6 +1059,7 @@ impl AppConfig {
             || old.honeypot.listeners != new.honeypot.listeners
             || old.honeypot.shell != new.honeypot.shell
             || old.honeypot.credentials != new.honeypot.credentials
+            || old.honeypot.ai_agent != new.honeypot.ai_agent
             || old.honeypot.canary != new.honeypot.canary
             || old.honeypot.templates != new.honeypot.templates
             || old.honeypot.fingerprint != new.honeypot.fingerprint
@@ -1416,6 +1452,15 @@ auto_block = true
                 "docs/config.example.toml 缺少字段 `{name}`（新增配置字段必须同步进示例）"
             );
         }
+        // 子串检查只证明「名字出现过」，证明不了「值没漂」：示例里把 enabled 写成 true
+        // 或 max_body_kb 写成 0 都照样通过。默认值一致性在这里显式钉住（结构体已有
+        // PartialEq）；新增带默认值的段落时按同样方式补一行。
+        assert_eq!(
+            example.honeypot.ai_agent,
+            AiAgentConfig::default(),
+            "示例里的 [honeypot.ai_agent] 必须与 AiAgentConfig::default() 逐字段一致\
+             （新能力默认关、max_body_kb=16）"
+        );
     }
 
     fn collect_leaf_keys(value: &toml::Value, out: &mut Vec<String>) {

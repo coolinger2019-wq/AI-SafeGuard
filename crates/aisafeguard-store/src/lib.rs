@@ -37,6 +37,12 @@ pub struct EventRow {
     pub listener: String,
     pub remote_ip: String,
     pub remote_port: u16,
+    /// 本地监听端口（plan-ai-agent T5 修补）：落库真实端口，不再按 listener 名
+    /// 从当前配置反查——改名/改端口后历史行原本会显示成 0 或错值。
+    /// `0` = 旧记录（该列引入前落库的行），展示层写「未知（旧记录）」，不是端口 0。
+    /// **刻意不进 canonical_event**（保持哈希链规范兼容，见 `llm_hint` 注释）。
+    #[serde(default)]
+    pub local_port: u16,
     pub summary: String,
     pub payload: String,
     /// HTTP 提示 JSON（0.5.0 E6，Detection 且 full 捕获可解析时非空）
@@ -51,6 +57,18 @@ pub struct EventRow {
     /// serde default 防新旧版本混跑——老服务 JSON 缺此字段时 GUI 不崩）
     #[serde(default)]
     pub rule_id: String,
+    /// AI Agent 指纹 JSON（plan-ai-agent T5：`HoneypotHit.llm_hint` 的序列化，
+    /// 只有带该提示的蜜罐命中才非空）。红线：里面只有 `key_masked` + `key_sha256`，
+    /// 永不含明文 key。
+    ///
+    /// **完整性边界（负责人裁决，2026-12-08）**：本列（与 `local_port` 一起）属
+    /// 证据明细，刻意不进 `canonical_event`——plan §D3 要求保持哈希链规范兼容，
+    /// 不进则不需升 chain v3。代价是明确的：**被原地改写不会被 `verify-log`
+    /// 检出**（链只覆盖 canonical 的 12 列）。展示层必须把这句提示打出来
+    /// （见 [`ChainReport::OFF_CHAIN_NOTE`]），否则「链完整」会被误读成
+    /// 「整行都没被动过」。
+    #[serde(default)]
+    pub llm_hint: String,
     pub prev_hash: String,
     pub hash: String,
 }
@@ -251,6 +269,15 @@ pub struct ChainReport {
     pub broken_at: Option<i64>,
 }
 
+impl ChainReport {
+    /// 完整性边界提示（plan-ai-agent D3 裁决：不升 chain v3）。
+    /// 链只覆盖 `canonical_event` 的 12 列；`llm_hint` / `local_port` 是**未入链
+    /// 证据列**——被原地改写不会被本次校验检出。任何展示「链完整」的界面/CLI
+    /// （`verify-log`、备份恢复结果）都必须把这句话一并打出来。
+    pub const OFF_CHAIN_NOTE: &'static str =
+        "提示：llm_hint / local_port 为未入链证据列（证据明细），被原地改写不会被本条校验检出";
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -265,6 +292,10 @@ CREATE TABLE IF NOT EXISTS events (
     tls_fp      TEXT NOT NULL DEFAULT '',
     tls_ja4     TEXT NOT NULL DEFAULT '',
     rule_id     TEXT NOT NULL DEFAULT '',
+    llm_hint    TEXT NOT NULL DEFAULT '',
+    -- 本地监听端口（plan-ai-agent T5）：落库真实端口，历史行不回填（0 = 旧记录）。
+    -- 与 llm_hint 一样不进 canonical_event，保持链规范兼容。
+    local_port  INTEGER NOT NULL DEFAULT 0,
     prev_hash   TEXT NOT NULL DEFAULT '',
     hash        TEXT NOT NULL DEFAULT ''
 );
@@ -490,8 +521,27 @@ impl Store {
             conn: Mutex::new(conn),
         };
         store.migrate_pre_0_2()?;
+        store.ensure_indexes()?;
         store.ensure_chain_v2()?;
         Ok(store)
+    }
+
+    /// 后加证据列上的索引（不能写进 SCHEMA：老库的 events 表在
+    /// `migrate_pre_0_2` 补列之前还没有 llm_hint，SCHEMA 里的 CREATE INDEX
+    /// 会在 open 阶段直接报 "no such column" 把库打不开）。
+    ///
+    /// `idx_events_llm` 是 **partial index**（plan-ai-agent T5 审查 §4）：
+    /// AI 攻击面页每 2 秒查一次「带 llm_hint 的蜜罐命中」，13 万行实测 46ms 且
+    /// 带 TEMP B-TREE（`WHERE ... ORDER BY id DESC LIMIT n` 无法复用全表索引）。
+    /// 部分索引只索引有提示的行（通常个位数），按 id 排序天然有序 → 无需排序步骤。
+    fn ensure_indexes(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_llm ON events(id) WHERE llm_hint <> ''",
+            [],
+        )
+        .map_err(|e| Error::Store(e.to_string()))?;
+        Ok(())
     }
 
     /// 0.1 → 0.2 数据库搬迁：补哈希链列、为存量事件一次性补链。
@@ -513,6 +563,8 @@ impl Store {
             "ALTER TABLE intel ADD COLUMN auto_block INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE rules ADD COLUMN promoted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE events ADD COLUMN interaction TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE events ADD COLUMN llm_hint TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE events ADD COLUMN local_port INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE proposals ADD COLUMN action TEXT NOT NULL DEFAULT 'block'",
             "ALTER TABLE fed_members ADD COLUMN max_seq INTEGER NOT NULL DEFAULT -1",
             "ALTER TABLE fed_members ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
@@ -1905,6 +1957,7 @@ mod tests {
                 payload: "p".into(),
                 http_hint: None,
                 interaction: None,
+                llm_hint: None,
             })
             .unwrap();
     }
@@ -1962,6 +2015,7 @@ mod tests {
                     payload: String::new(),
                     http_hint: None,
                     interaction: None,
+                    llm_hint: None,
                 })
                 .unwrap();
         };
@@ -2117,6 +2171,7 @@ mod tests {
                         response: "Linux debian 6.1.0".into(),
                     },
                 ]),
+                llm_hint: None,
             })
             .unwrap();
         // 存量形态：无 interaction

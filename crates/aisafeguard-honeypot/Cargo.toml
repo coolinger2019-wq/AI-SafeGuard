@@ -15,6 +15,9 @@ argon2.workspace = true
 # H300：template.toml 模板解析
 serde.workspace = true
 toml.workspace = true
+# plan-ai-agent T1：AI Agent 捕获的 key 指纹（sha256 关联同一个 agent 换 IP）——
+# 工作区既有依赖（core 的蜜饵水印同款），零新增外部包
+sha2.workspace = true
 # F791：MCP 蜜罐 JSON-RPC 2.0 消息解析（workspace 既有依赖，无新增）
 serde_json.workspace = true
 tokio.workspace = true

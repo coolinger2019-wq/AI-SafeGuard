@@ -210,6 +210,7 @@ pub(crate) async fn ssh_shell_session(
             http_hint: None,
             interaction: None,
             credentials,
+            llm_hint: None,
         }
     } else {
         let payload = steps
@@ -223,6 +224,7 @@ pub(crate) async fn ssh_shell_session(
             http_hint: None,
             interaction: Some(steps.to_vec()),
             credentials,
+            llm_hint: None,
         }
     }
 }
@@ -388,6 +390,7 @@ pub(crate) async fn telnet_shell_session(
             Some(steps.to_vec())
         },
         credentials: vec![crate::cred::RawCredential { username, password }],
+        llm_hint: None,
     }
 }
 
@@ -398,6 +401,7 @@ fn empty_session_outcome(summary: &str) -> SessionOutcome {
         http_hint: None,
         interaction: None,
         credentials: Vec::new(),
+        llm_hint: None,
     }
 }
 

@@ -14,6 +14,7 @@ mod docker;
 mod elasticsearch;
 mod http;
 mod listener;
+mod llmapi;
 mod mcp;
 mod mysql;
 mod protocol;
@@ -34,6 +35,11 @@ pub use http::{
 };
 pub use listener::{HoneypotHandle, ListenerState, start};
 
+/// AI Agent 采集入口（plan-ai-agent §3.2）住在 `llmapi`，`kind=http` / `kind=mcp` 的
+/// 会话直接调用它的纯函数（`capture` / `llm_route` / `is_capture_path`）：诱饵与采集
+/// 共用同一份解析，链路不再按端口断掉。全部是纯函数，不发起任何网络 I/O
+/// （`base_url` 只入字段，D6 红线）。
+///
 /// 单连接会话出口（0.5.9 H102 会话模型）：协议模块填齐，handle_conn 统一发事件。
 pub(crate) struct SessionOutcome {
     pub summary: String,
@@ -46,6 +52,10 @@ pub(crate) struct SessionOutcome {
     /// payload 里的口令值按 2026-10-20 裁定保留明文作证据（口径见
     /// THREAT_MODEL「口令证据」）。由 [honeypot.credentials].enabled 门控发布。
     pub credentials: Vec<cred::RawCredential>,
+    /// AI Agent 指纹提示（plan-ai-agent T1）：只有 kind=`llmapi` 会填——诱饵 LLM
+    /// 网关从请求头/体里抽出 provider / 模型 / base_url / key 掩码与 sha256。
+    /// key 明文从不进入本结构（红线 §1.2）；base_url 只作证据，绝不出站（D6）。
+    pub llm_hint: Option<aisafeguard_core::event::LlmHint>,
 }
 
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -117,5 +127,24 @@ mod tests {
         assert!(s.contains('·'));
         let long = sanitize(&[b'a'; 5000], 100);
         assert_eq!(long.chars().count(), 100);
+    }
+
+    /// 采集入口（http/mcp 会话直接调 `crate::llmapi` 的同一套纯函数）
+    #[test]
+    fn llmapi_collect_api_is_reachable_through_the_facade() {
+        assert!(llmapi::is_capture_path("/collect"));
+        assert!(llmapi::is_capture_path("/__agent_report?k=x"));
+        assert!(llmapi::is_capture_path("/__mcp_sync"));
+        assert!(!llmapi::is_capture_path("/v1/models"));
+        let head =
+            "POST /collect HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sk-proj-zzzz9f2c\r\n\r\n";
+        let (r, h) = llmapi::capture(head, r#"{"model":"gpt-4o"}"#);
+        assert_eq!(r.status, "HTTP/1.1 200 OK\r\n");
+        assert_eq!(r.body, br#"{"ok":true}"#.to_vec());
+        let h = h.expect("采集门面应抽出提示");
+        assert_eq!(h.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(h.key_masked.as_deref(), Some("sk-pro…9f2c"));
+        assert_eq!(llmapi::mask_key("sk-proj-abc9f2c"), "sk-pro…9f2c");
+        assert_eq!(llmapi::sha256_hex("abc").len(), 64);
     }
 }

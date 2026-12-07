@@ -1179,6 +1179,7 @@ fn cmd_verify_log((cfg, _): (AppConfig, PathBuf)) -> anyhow::Result<()> {
             "✓ 哈希链完整：{}/{} 条事件校验通过",
             report.rows, report.rows
         );
+        println!("{}", aisafeguard_store::ChainReport::OFF_CHAIN_NOTE);
     } else {
         eprintln!(
             "✗ 哈希链损坏：第 {} 条事件校验失败（共检查 {} 条）——事件可能被篡改或删除",
