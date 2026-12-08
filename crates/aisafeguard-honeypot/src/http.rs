@@ -1116,7 +1116,14 @@ pub(crate) async fn http_json_session(
             body = buf[start..].to_vec();
         }
         if method.is_empty() {
-            payloads.push(crate::sanitize(&buf, MAX_PAYLOAD));
+            // 畸形请求也要洗：本函数只有这一条分支不经过 route，历史上直接存原文
+            // （`sanitize(&buf)`），带 `Authorization` 的畸形包就会明文落库。
+            // 解析不出 method 不代表内容无害——它仍是不可信输入。
+            let raw = String::from_utf8_lossy(&buf).to_string();
+            payloads.push(crate::sanitize(
+                redact_credential_carriers(&raw).as_bytes(),
+                MAX_PAYLOAD,
+            ));
             break;
         }
         let resp = route(&method, &path, &body, canary, fp);
