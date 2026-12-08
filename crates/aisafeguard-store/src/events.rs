@@ -57,18 +57,24 @@ fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
 /// ——旧的 `WHERE kind=... AND llm_hint<>'' ORDER BY id DESC LIMIT n` 会先把
 /// 命中的行全排一遍（13 万行实测 46ms + 临时 B 树），页面每 2 秒跑一次。
 /// `llm_hint` 只有蜜罐命中会写，所以不需要再带 `kind = 'honeypot_hit'`。
-fn llm_captures_sql() -> String {
-    // 排除本机回环来源：真实攻击不可能来自 127.0.0.1/::1，那里的捕获一定是
+fn llm_captures_sql(include_loopback: bool) -> String {
+    // 默认排除本机回环来源：真实攻击不可能来自 127.0.0.1/::1，那里的捕获一定是
     // 本机自检或端口转发回灌（例如装完随手 curl 一下验证诱饵）。把它们混进
     // 「AI 攻击面」只会让运维者把自测 key 当成真捕获。
     //
+    // `include_loopback=true` 时不过滤——运维装完想确认链路通，需要看到自己刚打的那条。
+    //
     // 不删行：删事件会断哈希链（实测 verify-log 立刻报「第 N 条校验失败」），
     // 链完整性比界面干净更重要——所以过滤放在查询层。
+    let loopback_filter = if include_loopback {
+        ""
+    } else {
+        " AND remote_ip NOT IN ('127.0.0.1', '::1', '::ffff:127.0.0.1')"
+    };
     format!(
         "SELECT {EVENT_COLUMNS} FROM events WHERE id IN \
          (SELECT id FROM events INDEXED BY idx_events_llm \
-          WHERE llm_hint <> '' \
-            AND remote_ip NOT IN ('127.0.0.1', '::1', '::ffff:127.0.0.1') \
+          WHERE llm_hint <> ''{loopback_filter} \
           ORDER BY id DESC LIMIT ?1) ORDER BY id DESC"
     )
 }
@@ -442,10 +448,10 @@ impl Store {
     ///
     /// 查询形态见 [`llm_captures_sql`]：走 partial index `idx_events_llm`，
     /// 无 TEMP B-TREE（13 万行实测从 46ms 降到亚毫秒级）。
-    pub fn recent_llm_captures(&self, limit: u32) -> Result<Vec<EventRow>> {
+    pub fn recent_llm_captures(&self, limit: u32, include_loopback: bool) -> Result<Vec<EventRow>> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(&llm_captures_sql())
+            .prepare(&llm_captures_sql(include_loopback))
             .map_err(|e| Error::Store(e.to_string()))?;
         let rows = stmt
             .query_map(params![limit], event_row)
@@ -824,7 +830,7 @@ mod tests {
             let conn = store.lock().expect("连接");
             let plan: Vec<String> = {
                 let mut stmt = conn
-                    .prepare(&format!("EXPLAIN QUERY PLAN {}", llm_captures_sql()))
+                    .prepare(&format!("EXPLAIN QUERY PLAN {}", llm_captures_sql(false)))
                     .expect("prepare EXPLAIN");
                 stmt.query_map(params![200u32], |r| r.get::<_, String>(3))
                     .expect("query_map")
@@ -847,7 +853,7 @@ mod tests {
         );
 
         // 语义不变：只有带提示的行、最新在前、limit 生效
-        let rows = store.recent_llm_captures(2).expect("取捕获");
+        let rows = store.recent_llm_captures(2, false).expect("取捕获");
         assert_eq!(rows.len(), 2);
         assert!(rows.windows(2).all(|w| w[0].id > w[1].id), "id 降序");
         assert!(rows.iter().all(|r| !r.llm_hint.is_empty()));

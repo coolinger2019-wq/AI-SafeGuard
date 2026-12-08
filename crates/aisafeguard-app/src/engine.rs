@@ -1077,8 +1077,12 @@ impl EngineHandle {
     /// AI Agent 捕获列表（plan-ai-agent T5）：store 里带 `llm_hint` 的蜜罐命中，
     /// 拍平成展示行。只读、只出掩码 + sha256（红线 §1.2）。
     /// `limit` 同时用于 SQL LIMIT 与结果截断，页面/API 各自决定取多少。
-    pub fn list_llm_captures(&self, limit: u32) -> Result<Vec<LlmCaptureRow>> {
-        let rows = self.store.recent_llm_captures(limit)?;
+    pub fn list_llm_captures(
+        &self,
+        limit: u32,
+        include_loopback: bool,
+    ) -> Result<Vec<LlmCaptureRow>> {
+        let rows = self.store.recent_llm_captures(limit, include_loopback)?;
         // 本地端口来自行内 local_port（不再按 listener 名从当前配置反查）
         Ok(collect_llm_captures(rows, limit as usize))
     }
@@ -3836,9 +3840,14 @@ impl Console for EmbeddedConsole {
         self.0.list_ai_runs(limit).map_err(anyhow::Error::msg)
     }
 
-    fn list_llm_captures(&self, limit: u32) -> anyhow::Result<Vec<crate::engine::LlmCaptureRow>> {
+    fn list_llm_captures(
+        &self,
+        limit: u32,
+        include_loopback: bool,
+    ) -> anyhow::Result<Vec<crate::engine::LlmCaptureRow>> {
         // 显式走固有方法（同名 trait 方法在这里会被解析成本方法，写成 UFCS 防递归）
-        EngineHandle::list_llm_captures(self.0.as_ref(), limit).map_err(anyhow::Error::msg)
+        EngineHandle::list_llm_captures(self.0.as_ref(), limit, include_loopback)
+            .map_err(anyhow::Error::msg)
     }
 
     fn llm_capture_plain_key(&self, id: i64) -> anyhow::Result<Option<String>> {

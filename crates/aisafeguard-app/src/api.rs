@@ -1389,6 +1389,11 @@ async fn ai_runs(State(s): State<AppState>) -> Response {
 #[derive(Deserialize)]
 struct AiAgentsQuery {
     limit: Option<u32>,
+    /// `?include_loopback=1`：把本机回环来源的自检记录也带上。
+    ///
+    /// 默认排除（真实攻击不会来自 127.0.0.1），但装完后运维常想自己打一发
+    /// 确认诱饵/采集链路通——那时就需要看到自己刚打的那条。
+    include_loopback: Option<u8>,
 }
 
 /// AI 攻击面取数的 limit 口径（缺省 200、上限 1000）。抽成纯函数：
@@ -1405,7 +1410,8 @@ fn ai_agents_limit(requested: Option<u32>) -> u32 {
 /// 要看待证据走 /api/events（本地回环 + Bearer 同口径）。
 async fn ai_agents(State(s): State<AppState>, Query(q): Query<AiAgentsQuery>) -> Response {
     let limit = ai_agents_limit(q.limit);
-    match s.engine.list_llm_captures(limit) {
+    let include_loopback = q.include_loopback.unwrap_or(0) != 0;
+    match s.engine.list_llm_captures(limit, include_loopback) {
         Ok(rows) => Json(crate::engine::AiAgentsView::of(&rows)).into_response(),
         Err(e) => err_resp(e),
     }
@@ -1517,7 +1523,7 @@ mod ai_agents_tests {
             ))
             .expect("落库普通命中");
 
-        let rows = store.recent_llm_captures(50).expect("取捕获");
+        let rows = store.recent_llm_captures(50, false).expect("取捕获");
         let view = crate::engine::AiAgentsView::of(&crate::engine::collect_llm_captures(rows, 50));
 
         assert_eq!(view.window_total, 1, "只有带 llm_hint 的事件进列表");
@@ -1615,7 +1621,7 @@ mod ai_agents_tests {
                 ))
                 .expect("落库");
         }
-        let rows = store.recent_llm_captures(2).expect("取捕获");
+        let rows = store.recent_llm_captures(2, false).expect("取捕获");
         let view = crate::engine::AiAgentsView::of(&crate::engine::collect_llm_captures(rows, 2));
         assert_eq!(view.window_total, 2, "limit=2 只回 2 条");
         let _ = std::fs::remove_dir_all(&dir);

@@ -43,7 +43,13 @@ pub trait Console: Send + Sync {
     fn list_ai_runs(&self, limit: u32) -> anyhow::Result<Vec<AiRunRow>>;
     /// AI Agent 捕获列表（plan-ai-agent T5）：蜜罐里带 `llm_hint` 的命中，
     /// 只含 key 掩码 + sha256。内嵌走本机 store，远程走 /api/ai-agents。
-    fn list_llm_captures(&self, limit: u32) -> anyhow::Result<Vec<crate::engine::LlmCaptureRow>>;
+    /// `include_loopback`：是否带上本机回环来源的自检记录（默认 false——
+    /// 真实攻击不会来自 127.0.0.1，装完自测才需要看到）。
+    fn list_llm_captures(
+        &self,
+        limit: u32,
+        include_loopback: bool,
+    ) -> anyhow::Result<Vec<crate::engine::LlmCaptureRow>>;
     /// 按需取某条 AI 捕获的**明文** key（「AI 攻击面」页的复制按钮用）。
     ///
     /// 默认不支持：实现方要么本地查 payload、要么走 `/api/ai-agents/{id}/key`。

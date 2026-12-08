@@ -398,7 +398,7 @@ impl AisafeApp {
         // 其他页面每 2 秒远程打一次 /api/ai-agents 纯属浪费；首次进入该页由
         // 侧栏切换处立即补拉一次。
         if self.tab == Tab::AiAgent {
-            match self.eng.list_llm_captures(AI_AGENT_LIST_LIMIT) {
+            match self.eng.list_llm_captures(AI_AGENT_LIST_LIMIT, false) {
                 Ok(rows) => {
                     self.cache.llm_captures = rows;
                     self.cache.llm_captures_err = None;
@@ -520,7 +520,7 @@ impl AisafeApp {
                             }
                             // 切到 AI 攻击面页立即拉一次捕获（同上：轮询只在页内执行）
                             if tab == Tab::AiAgent && self.tab != Tab::AiAgent {
-                                match self.eng.list_llm_captures(AI_AGENT_LIST_LIMIT) {
+                                match self.eng.list_llm_captures(AI_AGENT_LIST_LIMIT, false) {
                                     Ok(rows) => {
                                         self.cache.llm_captures = rows;
                                         self.cache.llm_captures_err = None;
