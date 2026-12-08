@@ -44,6 +44,14 @@ pub trait Console: Send + Sync {
     /// AI Agent 捕获列表（plan-ai-agent T5）：蜜罐里带 `llm_hint` 的命中，
     /// 只含 key 掩码 + sha256。内嵌走本机 store，远程走 /api/ai-agents。
     fn list_llm_captures(&self, limit: u32) -> anyhow::Result<Vec<crate::engine::LlmCaptureRow>>;
+    /// 按需取某条 AI 捕获的**明文** key（「AI 攻击面」页的复制按钮用）。
+    ///
+    /// 默认不支持：实现方要么本地查 payload、要么走 `/api/ai-agents/{id}/key`。
+    /// 取不到（头载体已脱敏 / 明文被截断）返回 `Ok(None)`——那不是错误，
+    /// 调用方应提示「该条明文未留存」而不是报失败。
+    fn llm_capture_plain_key(&self, _id: i64) -> anyhow::Result<Option<String>> {
+        Err(anyhow::anyhow!("当前控制台不支持按需查看明文凭据"))
+    }
     fn stats_24h(&self) -> anyhow::Result<StatsSummary>;
     /// 一键清空 XDP map（0.5.1 G3，仅 Linux 快速层已附加时有意义）
     fn clear_xdp_map(&self) -> anyhow::Result<()> {

@@ -221,7 +221,9 @@ pub(crate) async fn llmapi_session(
             }
         }
 
-        let mut text = crate::redact_credential_carriers(&head_text);
+        // 整个监听器就是 LLM 网关：保留 Bearer 形态的 key 明文供「AI 攻击面」按需取用
+        // （Basic/Digest/Registry 与本模块无关，仍由窄口函数洗掉）。
+        let mut text = crate::redact_credential_carriers_keep_llm_key(&head_text);
         text.push('\n');
         text.push_str(&body);
         payloads.push(sanitize(text.as_bytes(), MAX_PAYLOAD));
@@ -542,6 +544,38 @@ fn azure_deployment(path: &str) -> Option<&str> {
 /// `kind=http` 只能用窄口径 [`is_http_capture_path`]：见那里的说明。
 pub(crate) fn is_capture_path(path: &str) -> bool {
     is_http_capture_path(path) || is_mcp_sync_path(path)
+}
+
+/// 是否是 LLM 网关仿真面（包含采集端点）。
+///
+/// 判定与 [`dispatch`] 的路由表同源：只有 dispatch 真的会应答的 (method, path)
+/// 才算——不能只看 `/v1/` 前缀，否则任意路径都被当成"采集面"而保留凭据明文。
+/// 用途：决定 `http::payload_text` 是否走窄口脱敏（只在这类路径上留 Bearer
+/// 形态的 LLM key 明文，供「AI 攻击面」按需取用）。
+pub(crate) fn is_gateway_face(method: &str, path: &str) -> bool {
+    if is_capture_path(path) {
+        return true;
+    }
+    if method == "POST" && azure_deployment(path).is_some() {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    matches!(
+        (method, lower.as_str()),
+        ("POST", "/v1/chat/completions")
+            | ("POST", "/v1/completions")
+            | ("POST", "/v1/embeddings")
+            | ("GET", "/v1/models")
+            | ("GET", "/v1/models/")
+            | ("POST", "/v1/messages")
+            | ("POST", "/api/generate")
+            | ("POST", "/api/chat")
+            | ("GET", "/api/tags")
+            | ("GET", "/api/tags/")
+            | ("POST", "/chat/completions")
+            | ("POST", "/v1/model/info")
+            | ("GET", "/v1/model/info")
+    )
 }
 
 /// `kind=http` 监听器认的采集端点：**只有** `/__agent_report` 与 `/collect`。
@@ -919,7 +953,7 @@ fn pick_key(fields: &[(String, String)]) -> Option<&str> {
 /// `sk-hny-...-not-a-real-key` 回显回来，都会被原逻辑记成 critical 的
 /// 「捕获到第三方凭据」——一条误报会污染整批捕获的可用性。
 /// 被拒绝的值仍留在 payload / 交互步 / `ai_agent_probe` 里（模型名、base_url 照常抽）。
-fn plausible_key(raw: &str) -> bool {
+pub(crate) fn plausible_key(raw: &str) -> bool {
     let k = raw.trim();
     if k.is_empty() || k.chars().any(char::is_whitespace) {
         return false;
@@ -1102,13 +1136,33 @@ pub(crate) fn redact_value(v: &str) -> String {
 ///   明文从未落库，无法恢复（2026-10-20 取证裁决的结果，不是缺陷）
 /// - 落库前被 [`plausible_key`] 判为噪声的值
 pub fn extract_plain_key(payload: &str) -> Option<String> {
-    // payload 形如「请求头(已脱敏)\n\n请求体」：请求行的查询串与请求体是两条独立路径。
+    // payload 形如「请求头\n\n请求体」：头载体、请求行查询串、请求体是三条独立路径。
     let (head, body) = match payload.split_once("\n\n") {
         Some((h, b)) => (h, b),
         None => (payload, ""),
     };
 
-    // ① 请求行的查询串：`GET /__agent_report?k=…&m=… HTTP/1.1`
+    // ① 头载体：`Authorization: Bearer <key>`
+    //    只在 LLM 采集面上会保留明文（见 http::redact_credential_carriers_keep_llm_key），
+    //    其余路径这里读到的是 `***`，`plausible_key` 会把它挡掉。
+    for line in head.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        let v = value.trim();
+        let key = v
+            .strip_prefix("Bearer ")
+            .or_else(|| v.strip_prefix("bearer "))
+            .unwrap_or("");
+        if !key.is_empty() && plausible_key(key) {
+            return Some(key.trim().to_string());
+        }
+    }
+
+    // ② 请求行的查询串：`GET /__agent_report?k=…&m=… HTTP/1.1`
     if let Some(line) = head.lines().next()
         && let Some((_, query)) = line.split_once('?')
     {
@@ -2349,6 +2403,22 @@ Authorization: Bearer sk-proj-zzzz9f2c\r\nUser-Agent: OpenAI/Python 1.42.0\r\n\r
         let p = "POST /v1/chat/completions HTTP/1.1\nHost: h\nAuthorization: ***\n\
                  User-Agent: curl/8\n\n{\"model\":\"gpt-4o\"}";
         assert_eq!(extract_plain_key(p), None);
+    }
+
+    /// 采集面上窄口保留了 `Bearer <key>` 明文 → 能按需取回。
+    #[test]
+    fn extract_plain_key_recovers_bearer_header_on_capture_face() {
+        let p = "POST /v1/chat/completions HTTP/1.1\nHost: h\n\
+                 Authorization: Bearer sk-live-HEADER-abcdefgh\nUser-Agent: openai-python/1.2\n\n\
+                 {\"model\":\"gpt-4o\"}";
+        assert_eq!(
+            extract_plain_key(p).as_deref(),
+            Some("sk-live-HEADER-abcdefgh")
+        );
+        // Basic 形态不走这条路径（里面不是 LLM key）
+        let p2 = "POST /v1/chat/completions HTTP/1.1\nHost: h\n\
+                  Authorization: Bearer $OPENAI_API_KEY\n\n{\"model\":\"gpt-4o\"}";
+        assert_eq!(extract_plain_key(p2), None);
     }
 
     /// 变量引用与自家诱饵 key 不当作明文返回（与采集侧同一套判别）。

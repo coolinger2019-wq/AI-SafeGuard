@@ -72,7 +72,7 @@
 
 | 位置 | 内容 | 依据 / 约束 |
 |---|---|---|
-| 蜜罐会话 `payload` 证据列 | **请求体原文**（含 key 明文）；请求头只留**脱敏后**的形态 | 按 2026-10-20 取证裁决保留，与假 Shell 逐命令记录同一出口；受 `MAX_PAYLOAD` 截断，超限写 `[请求体超限截断]` 标记；仅本地库，**不外发**。头部载体（`Authorization` / `Proxy-Authorization` / `X-Registry-Auth`）按同一裁定由 `redact_credential_carriers` 把值整体替换为 `***`，故头部里的 key 只以掩码 + sha256 留存（结构化列），不留明文 |
+| 蜜罐会话 `payload` 证据列 | **请求体原文**（含 key 明文）；请求头按路径分两种口径（见下） | 按 2026-10-20 取证裁决保留，与假 Shell 逐命令记录同一出口；受 `MAX_PAYLOAD` 截断，超限写 `[请求体超限截断]` 标记；仅本地库，**不外发**。**头载体口径**：普通诱饵页面上 `Authorization` / `Proxy-Authorization` / `X-Registry-Auth` 的值整体替换为 `***`（`redact_credential_carriers`）；**仅 LLM 采集面**（`/__agent_report`、`/collect`、`/v1/*` 网关、MCP 同步）额外保留 `Authorization: Bearer <可识别的 LLM key>` 明文（`redact_credential_carriers_keep_llm_key`），供「AI 攻击面」按需取真实 key。`Basic` / `Digest` / `X-Registry-Auth` 即使在采集面也照旧洗掉——它们装的是**真实账号密码**，不是本功能的取证对象 |
 | `events.llm_hint` 结构化列 | `provider` / `model` / `base_url` / `framework` / `user_agent` / `capture_path` + **只有** `key_masked` + `key_sha256` | 掩码＝前 6 后 4（≤12 字符全掩码 `…`）；sha256 不可逆、仅用于跨事件关联；`base_url` 在**入库前**即洗掉 userinfo 与凭据类查询参数 |
 
 `base_url` 是攻击者可控输入，清洗发生在抽取阶段（`llmapi.rs` 的 `scrub_url`），不是展示阶段补的——`user:pass@host` 只留 host，`?api_key=/token=/secret=/password=` 一律替换为 `***`。它**永远不会被用于发起任何出站请求**（否则蜜罐自身成为 SSRF 跳板 / 钓鱼基础设施）。
@@ -85,7 +85,9 @@
 | syslog | `forward::syslog_line` 对 MSG 字段洗 | 只发 `summary`，同一套字段级脱敏 + 控制字符归空格 |
 | AI 分析上送 | `engine::prompt_events_json` 组装 prompt 前逐条洗 | 只上送 `ts` / `listener` / `remote_ip` / 洗过的 `summary` / 截断并洗过的 `payload`；**`llm_hint` 整列不上送**，脱敏规则与 webhook 共用 `redact_secret_fields` |
 
-关键点：**本地库保持原文，外发只发副本**——脱敏函数 `pub fn event_for_outbound(ev: &SecurityEvent) -> SecurityEvent` 先 `clone()` 再改，store 里的原文与哈希链不受影响。这条边界由单测钉住（`forward` 侧 `outbound_copy_is_redacted_but_local_store_keeps_plaintext`）。
+关键点：**本地库保持原文，外发只发副本**——脱敏函数 `pub fn event_for_outbound(ev: &SecurityEvent) -> SecurityEvent` 先 `clone()` 再改，store 里的原文与哈希链不受影响。这条边界由单测钉住（`forward` 侧 `outbound_copy_is_redacted_but_local_store_keeps_plaintext`；针对采集面保留的 Bearer 明文另有 `outbound_copy_strips_bearer_key_kept_for_ai_surface` 锁住）。
+
+**`export-events` 是另一个出站口**：它写出的 JSONL 会按外发口径再洗一遍（`cmd_export_events` 对 `payload` / `summary` 调 `redact_secret_fields`），所以导出件里没有明文凭据；需要原文请直接查本地 DB。DB 备份与 `archive/` 归档属**本地留存**，保留完整证据，不在此列。
 
 只洗结构化记录是不够的：MCP 幽灵工具的定罪串里带参数原文，`api_key` 会随 `Detection.evidence` 走 syslog/webhook 出去——所以 `Detection` 分支单独洗，且 mcp 侧先做一次字段级脱敏（`mcp::redact_secrets`）再拼证据串。
 

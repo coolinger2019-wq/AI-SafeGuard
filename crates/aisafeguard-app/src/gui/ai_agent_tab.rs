@@ -308,10 +308,28 @@ impl AisafeApp {
             .ai_agent_detail
             .and_then(|id| rows.iter().find(|c| c.event_id == id).cloned());
         let copy = detail.as_ref().and_then(|cap| detail_panel(ui, cap));
-        if let Some(sha) = copy {
+        match copy {
             // 可复制 sha256：上报/关联时手抄 64 位十六进制不现实
-            ui.ctx().copy_text(sha);
-            self.set_toast(t("已复制 sha256 指纹", "sha256 fingerprint copied"));
+            Some(CopyAction::Sha(sha)) => {
+                ui.ctx().copy_text(sha);
+                self.set_toast(t("已复制 sha256 指纹", "sha256 fingerprint copied"));
+            }
+            // 按需取明文 key：走 Console（本地查 payload / 远程调 /api/ai-agents/{id}/key）
+            Some(CopyAction::PlainKey(id)) => match self.eng.llm_capture_plain_key(id) {
+                Ok(Some(key)) => {
+                    ui.ctx().copy_text(key);
+                    self.set_toast(t("已复制明文 key", "plaintext key copied"));
+                }
+                Ok(None) => self.set_toast(t(
+                    "该条明文未留存（头载体已脱敏或 payload 被截断）",
+                    "No plaintext for this capture (header carrier masked or payload truncated)",
+                )),
+                Err(e) => self.set_toast(&format!(
+                    "{}: {e}",
+                    t("取明文失败", "Failed to read plaintext")
+                )),
+            },
+            None => {}
         }
         if detail.is_none() {
             ui.add_space(space::S);
@@ -586,10 +604,18 @@ fn row_compact(ui: &mut egui::Ui, cap: &LlmCaptureRow, w: &CompactWidths) {
     });
 }
 
-/// 详情面板：完整字段 + UA + 命中路由 + 关联事件 id + 可复制 sha256。
-/// 返回 Some(sha) = 用户点了复制按钮。
-fn detail_panel(ui: &mut egui::Ui, cap: &LlmCaptureRow) -> Option<String> {
-    let mut copy = None;
+/// 详情面板里用户点了哪个复制按钮。
+enum CopyAction {
+    /// 复制 sha256 指纹（本地即可，无需取明文）
+    Sha(String),
+    /// 按需取该条捕获的明文 key（需要 Console 往返 + 服务端审计）
+    PlainKey(i64),
+}
+
+/// 详情面板：完整字段 + UA + 命中路由 + 关联事件 id + 复制按钮。
+/// 返回 `Some(_)` = 用户点了某个复制按钮。
+fn detail_panel(ui: &mut egui::Ui, cap: &LlmCaptureRow) -> Option<CopyAction> {
+    let mut copy: Option<CopyAction> = None;
     ui.add_space(space::S);
     Frame::new()
         .fill(bg_card())
@@ -633,7 +659,8 @@ fn detail_panel(ui: &mut egui::Ui, cap: &LlmCaptureRow) -> Option<String> {
                 field(ui, t("解析失败", "Parse error"), e);
             }
 
-            // key：掩码 + 可复制的 sha256（明文在这里也不存在）
+            // key：掩码 + 复制按钮。明文不缓存、不渲染——点「复制明文」时才
+            // 向 Console 取一次（服务端每次取用都写审计日志）。
             field(
                 ui,
                 t("key 掩码", "Key (masked)"),
@@ -650,7 +677,19 @@ fn detail_panel(ui: &mut egui::Ui, cap: &LlmCaptureRow) -> Option<String> {
                     ))
                     .clicked()
             {
-                copy = cap.key_sha256.clone();
+                copy = cap.key_sha256.clone().map(CopyAction::Sha);
+            }
+            // 复制明文 key：仅当这条确实捕获到 key 时才给按钮（没 key 的命中没必要点）
+            if cap.key_masked.is_some()
+                && ui
+                    .add(egui::Button::new(
+                        RichText::new(t("复制明文 key", "Copy plaintext key"))
+                            .size(type_scale::MICRO)
+                            .color(warn()),
+                    ))
+                    .clicked()
+            {
+                copy = Some(CopyAction::PlainKey(cap.event_id));
             }
             ui.add_space(space::XS);
             ui.add(

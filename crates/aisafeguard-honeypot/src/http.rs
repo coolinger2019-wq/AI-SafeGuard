@@ -492,11 +492,45 @@ pub fn content_length(head_text: &str) -> usize {
 /// 口径见 THREAT_MODEL「口令证据」）；正式凭证记录走 CredentialObserved
 /// （argon2id 哈希，cred.rs 红线只约束正式记录与可逆信息）。
 pub fn redact_credential_carriers(text: &str) -> String {
+    redact_credential_carriers_ex(text, false)
+}
+
+/// 窄口版本（plan-ai-agent：AI 攻击面要能看真实 key）。
+///
+/// 只对 `Authorization: Bearer <可识别的 LLM key>` 保留明文，其余一切照旧洗：
+/// - `Basic` / `Digest` → 里面是**真实账号密码**，不是我们要的东西
+/// - `X-Registry-Auth` / `Proxy-Authorization` → 同上
+/// - 值不像 key（`$VAR`、环境变量名、自家诱饵 key）→ 洗
+///
+/// 调用方必须已确认「这是 LLM 采集面」（llmapi 整个监听器、
+/// `/__agent_report`、`/collect`、`/__mcp_sync`、`/v1/*` 网关）——普通网页
+/// 诱饵与其它协议的 payload 一律走 [`redact_credential_carriers`]。
+///
+/// 明文只落本地 payload 证据列：出站三路（webhook/syslog/AI）与
+/// `export-events` 导出件都会再洗一遍；DB 备份与归档属本地留存，不在此列。
+pub fn redact_credential_carriers_keep_llm_key(text: &str) -> String {
+    redact_credential_carriers_ex(text, true)
+}
+
+fn redact_credential_carriers_ex(text: &str, keep_llm_key: bool) -> String {
     const CARRIERS: &[&str] = &["authorization:", "proxy-authorization:", "x-registry-auth:"];
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let lower = line.to_ascii_lowercase();
-        if CARRIERS.iter().any(|k| lower.trim_start().starts_with(k)) {
+        let hit = CARRIERS.iter().find(|k| lower.trim_start().starts_with(*k));
+        if let Some(carrier) = hit {
+            // 窄口：仅 `authorization:` + `Bearer <像 key 的值>` 保留
+            if keep_llm_key && *carrier == "authorization:" {
+                let value = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+                let key = value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+                    .unwrap_or("");
+                if !key.is_empty() && crate::llmapi::plausible_key(key) {
+                    out.push_str(line);
+                    continue;
+                }
+            }
             match line.find(':') {
                 Some(c) => {
                     out.push_str(&line[..=c]);
@@ -885,7 +919,11 @@ pub(crate) async fn http_session(
             content_length(&head_text)
         )
     });
-    let text = payload_text(&head_only, body_bytes, trunc_note);
+    // LLM 采集面才保留 Bearer key 明文（窄口，见 redact_credential_carriers_keep_llm_key）。
+    // 判定用「本条请求确实产出了 llm_hint」而不是只看路径：没有 hint 的命中不进
+    // 「AI 攻击面」列表，留着明文也取不到，等于白存一份凭据。
+    let keep_llm_key = ai.enabled && llm_hint.is_some();
+    let text = payload_text(&head_only, body_bytes, trunc_note, keep_llm_key);
     // 摘要不带查询串：`GET /__agent_report?k=<明文 key>&m=…` 的查询串里就是凭据，
     // 而摘要会进 syslog/webhook/AI prompt（外发面）与 UI 列表。payload 仍保留完整
     // 首行作证据——本地 store 的明文不受影响（2026-10-20 取证裁决）。
@@ -930,10 +968,21 @@ pub(crate) async fn http_session(
 /// 载荷拼装：头部（载体脱敏）+ 请求体（明文作证据）+ 可选截断标记。
 /// 标记必须留在载荷里（证据链不能静默失真）：先按 `MAX_PAYLOAD` 扣掉标记长度，
 /// 再清洗正文，否则长头会把标记挤出预算。
-fn payload_text(head_only: &str, body: Option<&[u8]>, note: Option<String>) -> String {
+fn payload_text(
+    head_only: &str,
+    body: Option<&[u8]>,
+    note: Option<String>,
+    keep_llm_key: bool,
+) -> String {
     let reserve = note.as_ref().map_or(0, |n| n.chars().count() + 1);
     let budget = MAX_PAYLOAD.saturating_sub(reserve);
-    let mut text = redact_credential_carriers(head_only);
+    // 窄口：LLM 采集面（/__agent_report、/collect、/v1/* 网关）保留 Bearer 形态的
+    // LLM key 明文，供「AI 攻击面」页按需取用；其余路径与其余载体照旧洗成 ***。
+    let mut text = if keep_llm_key {
+        redact_credential_carriers_keep_llm_key(head_only)
+    } else {
+        redact_credential_carriers(head_only)
+    };
     if let Some(b) = body {
         text.push('\n');
         text.push_str(&String::from_utf8_lossy(b));
@@ -1135,6 +1184,58 @@ mod tests {
     use super::*;
     use crate::{HoneypotHandle, start};
     use aisafeguard_core::config::{HoneypotConfig, ListenerConfig};
+
+    /// 窄口保留只认 `Authorization: Bearer <可识别 LLM key>`：
+    /// 同一行里的 registry 凭据照旧洗掉（它们是别人的密码，不是我们要的）。
+    #[test]
+    fn keep_llm_key_keeps_bearer_key_but_still_masks_registry() {
+        let req = "POST /__agent_report HTTP/1.1\r\nHost: h\r\n\
+                   Authorization: Bearer sk-live-abcdefghijklmnop\r\n\
+                   X-Registry-Auth: dXNlcjpwYXNz\r\n\r\n";
+        let out = redact_credential_carriers_keep_llm_key(req);
+        assert!(
+            out.contains("Bearer sk-live-abcdefghijklmnop"),
+            "LLM key 应保留明文: {out}"
+        );
+        assert!(
+            out.contains("X-Registry-Auth: ***"),
+            "registry 凭据仍要洗: {out}"
+        );
+        assert!(!out.contains("dXNlcjpwYXNz"), "registry 值不得泄漏: {out}");
+    }
+
+    /// Basic 里是**真实账号密码**，窄口也必须洗——这正是"不移除通用清洗"的理由。
+    #[test]
+    fn keep_llm_key_still_masks_basic_and_non_key_bearer() {
+        let basic = "GET /x HTTP/1.1\r\nAuthorization: Basic YWRtaW46SGVsbG8xMjM=\r\n\r\n";
+        let out = redact_credential_carriers_keep_llm_key(basic);
+        assert!(!out.contains("YWRtaW46"), "Basic 密码必须洗掉: {out}");
+        assert!(out.contains("Authorization: ***"), "{out}");
+
+        // 变量引用不是 key，洗掉（避免把 `$OPENAI_API_KEY` 当凭据存）
+        let var = "GET /x HTTP/1.1\r\nAuthorization: Bearer $OPENAI_API_KEY\r\n\r\n";
+        assert!(
+            !redact_credential_carriers_keep_llm_key(var).contains("OPENAI_API_KEY"),
+            "变量引用应洗掉"
+        );
+
+        // 自家诱饵 key 也不留（否则会把诱饵回显记成真实凭据）
+        let decoy = "GET /x HTTP/1.1\r\nAuthorization: Bearer sk-hny-AC1.x-not-a-real-key\r\n\r\n";
+        assert!(
+            !redact_credential_carriers_keep_llm_key(decoy).contains("sk-hny"),
+            "诱饵 key 应洗掉"
+        );
+    }
+
+    /// 老函数（非采集面）行为不变：Bearer LLM key 照样洗。
+    /// 这条锁住「窄口只在采集面生效」，防止以后被无差别放开。
+    #[test]
+    fn default_redaction_still_masks_bearer_llm_key() {
+        let req = "GET /x HTTP/1.1\r\nAuthorization: Bearer sk-live-abcdefghijklmnop\r\n\r\n";
+        let out = redact_credential_carriers(req);
+        assert!(!out.contains("sk-live"), "非采集面必须洗掉: {out}");
+        assert!(out.contains("Authorization: ***"), "{out}");
+    }
     use aisafeguard_core::event::{EventBus, SecurityEvent};
     use std::time::Duration;
 

@@ -206,6 +206,10 @@ snapshot_interval_secs = 3600
 # （provider / model / base_url / API key）。结构化记录只存掩码 + sha256；明文仅存在于
 # payload 证据列（受截断、不外发）。base_url 只作证据、绝不发起任何出站请求
 # （否则蜜罐自身成 SSRF 跳板）。
+# 头载体的 key（`Authorization: Bearer …`）也只在**本功能开启时的 LLM 采集面**上
+# 保留明文，供「AI 攻击面」页按需复制；Basic/Digest/X-Registry-Auth 等真实账号密码
+# 一律脱敏为 ***。所有明文只落本地：webhook/syslog/AI 上送与 `export-events`
+# 导出件都会再洗一遍，DB 备份与归档属本地留存。
 # Effect: off = llmapi listeners do not bind at all. Restart required.
 # 改了会怎样：关闭时 kind = "llmapi" 的监听器根本不绑定端口。需重启。
 enabled = false

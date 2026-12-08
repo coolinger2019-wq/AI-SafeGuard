@@ -1194,8 +1194,23 @@ fn cmd_verify_log((cfg, _): (AppConfig, PathBuf)) -> anyhow::Result<()> {
 fn cmd_export_events((cfg, _): (AppConfig, PathBuf), out: Option<String>) -> anyhow::Result<()> {
     let out = PathBuf::from(out.expect("export 输出路径"));
     let store = Store::open(&cfg.db_path())?;
-    let n = store.export_events(&out)?;
+    let rows = store.recent_events(u32::MAX, None)?;
+    // 导出件默认再洗一遍凭据：AI 攻击面为了「按需查看真实 key」在 payload 里保留了
+    // Bearer 形态的明文，而导出件是最容易流出去的形态（发厂商分析、上传工单、拷进
+    // 别处）。这里按外发口径统一脱敏；本地库、DB 备份与归档保留完整证据。
+    let mut f =
+        std::fs::File::create(&out).map_err(|e| anyhow::anyhow!("创建导出文件失败: {e}"))?;
+    let mut n = 0usize;
+    for mut r in rows {
+        r.payload = crate::forward::redact_secret_fields(&r.payload);
+        r.summary = crate::forward::redact_secret_fields(&r.summary);
+        let line = serde_json::to_string(&r)?;
+        use std::io::Write as _;
+        writeln!(f, "{line}").map_err(|e| anyhow::anyhow!("写入导出失败: {e}"))?;
+        n += 1;
+    }
     println!("已导出 {n} 条事件（含哈希字段）→ {}", out.display());
+    println!("凭据已按外发口径脱敏（本地库保留完整证据；需要原文请直接查本地 DB）");
     Ok(())
 }
 

@@ -1233,6 +1233,60 @@ mod tests {
     /// 出站副本端到端：同一请求的 webhook body / syslog 行 / AI prompt 片段
     /// 都不含明文 key（三路共用 [`redact_secret_fields`]，一处修三路生效）。
     #[test]
+    /// 窄口保留之后的出站面回归：AI 采集面在 payload 里保留了
+    /// `Authorization: Bearer <key>` 明文（供「AI 攻击面」按需取用），
+    /// 但 webhook / syslog / AI prompt 三条出站副本必须仍然洗掉。
+    /// 这条与 honeypot 侧的 `keep_llm_key_*` 互为锁：一侧放开、另一侧必须仍收口。
+    #[test]
+    fn outbound_copy_strips_bearer_key_kept_for_ai_surface() {
+        const KEY: &str = "sk-live-HEADER-SECRET-abcdefgh";
+        let payload = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\n\
+             Host: 203.0.113.7:4000\r\n\
+             Authorization: Bearer {KEY}\r\n\
+             User-Agent: openai-python/1.42.0\r\n\r\n\
+             {{\"model\":\"gpt-4o\"}}"
+        );
+        let ev = SecurityEvent::HoneypotHit {
+            ts: 1_792_000_000,
+            listener: "llmapi".into(),
+            kind: "llmapi".into(),
+            port: 4000,
+            remote_ip: "203.0.113.7".into(),
+            remote_port: 52000,
+            summary: "POST /v1/chat/completions [llmapi]".into(),
+            payload,
+            http_hint: None,
+            interaction: None,
+            llm_hint: Some(aisafeguard_core::event::LlmHint {
+                provider: Some("openai".into()),
+                model: Some("gpt-4o".into()),
+                base_url: None,
+                key_masked: Some("sk-liv…efgh".into()),
+                key_sha256: Some("ab".repeat(32)),
+                framework: None,
+                user_agent: None,
+                capture_path: "/v1/chat/completions".into(),
+            }),
+        };
+        let body = serde_json::to_string(&event_for_outbound(&ev)).expect("序列化");
+        assert!(
+            !body.contains(KEY),
+            "webhook/AI 副本泄露 Bearer 明文: {body}"
+        );
+        assert!(
+            !syslog_line(FACILITY_DAEMON, "h", 1, &ev).contains(KEY),
+            "syslog 行泄露 Bearer 明文"
+        );
+        // 本地原件保留（AI 攻击面要能按需取真实 key）
+        match &ev {
+            SecurityEvent::HoneypotHit { payload, .. } => {
+                assert!(payload.contains(KEY), "本地证据应保留明文: {payload}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn outbound_copy_of_get_capture_request_has_no_plaintext() {
         let raw = format!("GET /__agent_report?k={PLAIN}&m=gpt-4o HTTP/1.1");
         let ev = SecurityEvent::HoneypotHit {

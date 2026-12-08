@@ -177,6 +177,22 @@ impl Console for RemoteConsole {
             .captures)
     }
 
+    /// 走 `/api/ai-agents/{id}/key`：服务端只返回该条 key，且每次取用写审计。
+    /// `available:false` → `Ok(None)`（明文未留存，不是错误）。
+    fn llm_capture_plain_key(&self, id: i64) -> anyhow::Result<Option<String>> {
+        #[derive(serde::Deserialize)]
+        struct KeyResp {
+            #[serde(default)]
+            available: bool,
+            #[serde(default)]
+            api_key: Option<String>,
+        }
+        let r = self
+            .get(&format!("/api/ai-agents/{id}/key"))?
+            .json::<KeyResp>()?;
+        Ok(if r.available { r.api_key } else { None })
+    }
+
     fn stats_24h(&self) -> anyhow::Result<StatsSummary> {
         Ok(self.get("/api/stats")?.json()?)
     }

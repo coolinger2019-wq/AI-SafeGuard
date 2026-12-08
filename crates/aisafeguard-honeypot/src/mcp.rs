@@ -766,7 +766,15 @@ pub(crate) async fn mcp_session(
             Some(st) if st <= buf.len() => String::from_utf8_lossy(&buf[..st]).to_string(),
             _ => head_text.clone(),
         };
-        let mut text = crate::redact_credential_carriers(&head_only);
+        // MCP 是 LLM Agent 的主战场：保留 Bearer 形态的 key 明文供「AI 攻击面」
+        // 按需取用（Basic/Digest/Registry 仍洗掉）。
+        // 判定用「本会话已捕获到 llm_hint」而不是无条件：没有 hint 的请求不进
+        // 「AI 攻击面」列表，留着明文也取不到（纯 tools/list 探测就不该留）。
+        let mut text = if llm_hint.is_some() {
+            crate::redact_credential_carriers_keep_llm_key(&head_only)
+        } else {
+            crate::redact_credential_carriers(&head_only)
+        };
         if body_capable && !body.is_empty() {
             text.push('\n');
             text.push_str(&String::from_utf8_lossy(&body));

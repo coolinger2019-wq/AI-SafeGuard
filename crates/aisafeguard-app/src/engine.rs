@@ -3841,6 +3841,11 @@ impl Console for EmbeddedConsole {
         EngineHandle::list_llm_captures(self.0.as_ref(), limit).map_err(anyhow::Error::msg)
     }
 
+    fn llm_capture_plain_key(&self, id: i64) -> anyhow::Result<Option<String>> {
+        // 同样用 UFCS：trait 与本 impl 同名，直接 self.xxx 会递归到自己
+        EngineHandle::llm_capture_plain_key(self.0.as_ref(), id).map_err(anyhow::Error::msg)
+    }
+
     fn stats_24h(&self) -> anyhow::Result<StatsSummary> {
         self.0.stats_24h().map_err(anyhow::Error::msg)
     }

@@ -31,7 +31,7 @@ use tokio::io::AsyncReadExt;
 
 pub use http::{
     DECOY_PATHS, content_length, http_request_complete, is_decoy_path, is_login_path,
-    redact_credential_carriers,
+    redact_credential_carriers, redact_credential_carriers_keep_llm_key,
 };
 pub use listener::{HoneypotHandle, ListenerState, start};
 /// 按需从 payload 取明文 key（「复制明文」端点用；调用方负责鉴权与审计）。
