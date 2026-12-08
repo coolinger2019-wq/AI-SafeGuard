@@ -1954,12 +1954,16 @@ Host: x
                 SecurityEvent::Detection { kind, evidence, .. } if kind == "llm_key_capture" => {
                     saw_key_capture = true;
                     assert!(
-                        evidence.contains("sk-pro…9f2c"),
-                        "定罪证据应含掩码 key: {evidence}"
+                        evidence.contains("key_sha256="),
+                        "定罪证据应含指纹: {evidence}"
                     );
                     assert!(
                         !evidence.contains("sk-proj-abcdef9f2c"),
                         "定罪证据不得含明文 key: {evidence}"
+                    );
+                    assert!(
+                        !evidence.contains("sk-proj-"),
+                        "定罪证据不得含 key 前缀: {evidence}"
                     );
                 }
                 SecurityEvent::HoneypotHit {
@@ -1969,7 +1973,7 @@ Host: x
                     ..
                 } if summary.contains("ai-capture") => {
                     let hint = llm_hint.expect("http 采集路径必须填 HoneypotHit.llm_hint");
-                    assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                    assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                     assert_eq!(hint.model.as_deref(), Some("gpt-4o"));
                     assert_eq!(hint.base_url.as_deref(), Some("http://169.254.169.254/"));
                     assert_eq!(hint.capture_path, "/__agent_report");
@@ -2055,7 +2059,7 @@ Host: x
                 && summary.contains("ai-capture")
             {
                 let hint = llm_hint.expect("GET 形态也要填 llm_hint");
-                assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                 assert_eq!(hint.model.as_deref(), Some("gpt-4o"));
                 assert_eq!(hint.base_url.as_deref(), Some("http://169.254.169.254/"));
                 break;
@@ -2103,7 +2107,7 @@ Host: 127.0.0.1:8081\r\n\r\n";
                     "载荷应保留完整首行作证据: {payload}"
                 );
                 let hint = llm_hint.expect("GET 形态要填 llm_hint");
-                assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                 break;
             }
         }
@@ -2202,7 +2206,7 @@ User-Agent: OpenAI/Python 1.42.0\r\nContent-Length: {}\r\n\r\n{body}",
                 && summary.contains("ai-gateway")
             {
                 let hint = llm_hint.expect("网关请求必须填 llm_hint");
-                assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                 assert_eq!(hint.model.as_deref(), Some("gpt-4o-mini"));
                 assert_eq!(hint.framework.as_deref(), Some("openai-python"));
                 assert_eq!(hint.capture_path, "/v1/chat/completions");
@@ -2277,7 +2281,7 @@ Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 && summary.contains("ai-capture")
             {
                 let hint = llm_hint.expect("大体积配置也必须解析出 llm_hint");
-                assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                 assert_eq!(hint.model.as_deref(), Some("gpt-4o"));
                 break;
             }
@@ -2348,7 +2352,7 @@ Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     && summary.contains("ai-capture")
                 {
                     let hint = llm_hint.unwrap_or_else(|| panic!("{method} 也要读体抽提示"));
-                    assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                    assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                     break;
                 }
             }
@@ -2388,7 +2392,7 @@ Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 && summary.contains("ai-capture")
             {
                 let hint = llm_hint.expect("门控打满后带 llm_hint 的命中必须豁免");
-                assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                 break;
             }
         }

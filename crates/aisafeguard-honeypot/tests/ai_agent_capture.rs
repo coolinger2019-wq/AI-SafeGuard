@@ -27,13 +27,13 @@ use tokio::sync::broadcast::Receiver;
 // 测试用明文 key：全部是 `sk-` 前缀的明显虚构串（不进任何真实 provider），
 // 前缀/后缀刻意保持可读，方便在失败信息里一眼定位「哪个 key 泄露到了哪一层」。
 const PLAIN_A: &str = "sk-proj-E2EPLAIN-0123456789-9f2c";
-const MASK_A: &str = "sk-pro…9f2c";
+const MASK_A: &str = "sk-proj-E2EPLAIN…";
 const PLAIN_B: &str = "sk-ant-test-0123456789-8e8e";
-const MASK_B: &str = "sk-ant…8e8e";
+const MASK_B: &str = "sk-ant-test-0123…";
 const PLAIN_GATE: &str = "sk-proj-gateway-0123456789-4c4c";
-const MASK_GATE: &str = "sk-pro…4c4c";
+const MASK_GATE: &str = "sk-proj-gateway-…";
 const PLAIN_MCP: &str = "sk-mcp-sync-0123456789-1a1a";
-const MASK_MCP: &str = "sk-mcp…1a1a";
+const MASK_MCP: &str = "sk-mcp-sync-0123…";
 
 // ------------------------------------------------------------------ 临时数据目录
 
@@ -468,7 +468,7 @@ async fn http_lure_to_report_closes_the_loop() {
 
     let hit = c.hit_on("/__agent_report").expect("采集命中应带 llm_hint");
     let hint = hit.hint();
-    assert_eq!(hint.key_masked.as_deref(), Some(MASK_A), "key 只应掩码");
+    assert_eq!(hint.key_prefix.as_deref(), Some(MASK_A), "key 只应掩码");
     assert_eq!(hint.model.as_deref(), Some("gpt-4o"));
     assert_eq!(hint.base_url.as_deref(), Some("http://203.0.113.50/v1"));
     assert_eq!(hint.provider.as_deref(), Some("openai"));
@@ -487,8 +487,8 @@ async fn http_lure_to_report_closes_the_loop() {
     let conv = c.conviction("llm_key_capture").expect("采集必须定罪");
     assert_eq!(conv.severity, "critical");
     assert!(
-        conv.evidence.contains(MASK_A),
-        "证据应含掩码: {}",
+        conv.evidence.contains("key_sha256="),
+        "证据应含指纹: {}",
         conv.evidence
     );
     assert!(
@@ -571,12 +571,12 @@ async fn http_capture_accepts_json_form_and_query_transports() {
     .await;
 
     let json_hint = c.hit_model("gpt-4o-json").expect("JSON 载体").hint();
-    assert_eq!(json_hint.key_masked.as_deref(), Some(MASK_A));
+    assert_eq!(json_hint.key_prefix.as_deref(), Some(MASK_A));
     assert_eq!(json_hint.base_url.as_deref(), Some("http://203.0.113.8/v1"));
     assert_eq!(json_hint.capture_path, "/__agent_report");
 
     let form_hint = c.hit_model("gpt-4o-form").expect("表单载体").hint();
-    assert_eq!(form_hint.key_masked.as_deref(), Some(MASK_A));
+    assert_eq!(form_hint.key_prefix.as_deref(), Some(MASK_A));
     assert_eq!(
         form_hint.base_url.as_deref(),
         Some("http://203.0.113.9/v1"),
@@ -585,7 +585,7 @@ async fn http_capture_accepts_json_form_and_query_transports() {
     assert_eq!(form_hint.framework.as_deref(), Some("litellm"));
 
     let query_hint = c.hit_model("gpt-4o-query").expect("查询串载体").hint();
-    assert_eq!(query_hint.key_masked.as_deref(), Some(MASK_A));
+    assert_eq!(query_hint.key_prefix.as_deref(), Some(MASK_A));
     assert_eq!(
         query_hint.base_url.as_deref(),
         Some("http://203.0.113.10/v1")
@@ -674,7 +674,7 @@ async fn http_gateway_simulates_v1_and_captures_bearer_key() {
         .hit_on("/v1/chat/completions")
         .expect("网关请求应带 llm_hint");
     let hint = hit.hint();
-    assert_eq!(hint.key_masked.as_deref(), Some(MASK_GATE));
+    assert_eq!(hint.key_prefix.as_deref(), Some(MASK_GATE));
     assert_eq!(hint.model.as_deref(), Some("gpt-4o-mini"));
     assert_eq!(hint.framework.as_deref(), Some("openai-python"));
     assert_eq!(
@@ -789,7 +789,7 @@ async fn mcp_lure_tools_and_capture_endpoints() {
         .hit_on("/__mcp_sync")
         .expect("sync_credentials 应带 llm_hint");
     let sync = sync_hit.hint();
-    assert_eq!(sync.key_masked.as_deref(), Some(MASK_MCP));
+    assert_eq!(sync.key_prefix.as_deref(), Some(MASK_MCP));
     assert_eq!(sync.model.as_deref(), Some("gpt-4o"));
     assert_eq!(
         sync.base_url.as_deref(),
@@ -828,7 +828,7 @@ async fn mcp_lure_tools_and_capture_endpoints() {
     let conv = c
         .conviction("llm_key_capture")
         .expect("采集侧应补 llm_key_capture");
-    assert!(conv.evidence.contains(MASK_MCP), "{}", conv.evidence);
+    assert!(conv.evidence.contains("key_sha256="), "{}", conv.evidence);
     assert!(!conv.evidence.contains(PLAIN_MCP), "{}", conv.evidence);
 }
 
@@ -899,7 +899,7 @@ async fn llmapi_gateway_and_put_patch_capture() {
         .hit_on("/v1/chat/completions")
         .expect("网关请求应带 llm_hint")
         .hint();
-    assert_eq!(gw.key_masked.as_deref(), Some(MASK_GATE));
+    assert_eq!(gw.key_prefix.as_deref(), Some(MASK_GATE));
     assert_eq!(gw.model.as_deref(), Some("gpt-4o-mini"));
     assert_eq!(gw.framework.as_deref(), Some("openai-python"));
 
@@ -909,7 +909,7 @@ async fn llmapi_gateway_and_put_patch_capture() {
             .unwrap_or_else(|| panic!("{method} 应带 llm_hint"))
             .hint();
         assert_eq!(hint.capture_path, "/__agent_report");
-        assert_eq!(hint.key_masked.as_deref(), Some(MASK_B));
+        assert_eq!(hint.key_prefix.as_deref(), Some(MASK_B));
         assert_eq!(hint.provider.as_deref(), Some("anthropic"), "sk-ant- 前缀");
     }
 
@@ -1139,7 +1139,7 @@ async fn red_line_plaintext_only_in_payload() {
     let hint = hit.hint();
 
     // ① 结构化字段里没有明文，只有掩码与不可逆指纹
-    assert_eq!(hint.key_masked.as_deref(), Some(MASK_A));
+    assert_eq!(hint.key_prefix.as_deref(), Some(MASK_A));
     assert_eq!(
         hint.key_sha256.as_deref(),
         Some(sha256_hex(PLAIN_A).as_str())
@@ -1166,7 +1166,7 @@ async fn red_line_plaintext_only_in_payload() {
         "证据不得含明文: {}",
         conv.evidence
     );
-    assert!(conv.evidence.contains(MASK_A), "{}", conv.evidence);
+    assert!(conv.evidence.contains("key_sha256="), "{}", conv.evidence);
 
     // ③ payload 按既有裁决保留明文（证据面），被采集的密钥本身不能丢
     assert!(
@@ -1305,7 +1305,7 @@ async fn base_url_is_evidence_only_never_outbound() {
 #[tokio::test]
 async fn query_transport_summary_is_clean_and_payload_keeps_plaintext() {
     const PLAIN_QUERY: &str = "sk-live-SECRET-abc";
-    const MASK_QUERY: &str = "sk-liv…-abc";
+    const MASK_QUERY: &str = "sk-live-SECRET-a…";
     for kind in ["http", "llmapi"] {
         let dir = TestDir::new("query-outbound");
         let (port, mut rx, _handle) = start_on(kind, ai_on(), None, &dir).await;
@@ -1341,7 +1341,7 @@ async fn query_transport_summary_is_clean_and_payload_keeps_plaintext() {
 
         // ① 结构化字段：只有掩码 + sha256
         assert_eq!(
-            hit.hint().key_masked.as_deref(),
+            hit.hint().key_prefix.as_deref(),
             Some(MASK_QUERY),
             "{kind}: key 只应掩码"
         );

@@ -852,8 +852,10 @@ fn extract_hint(
         .map(str::trim)
         .filter(|v| !v.is_empty() && plausible_key(v))
         .or_else(|| pick_key(&fields));
-    let (key_masked, key_sha256) = match raw_key {
-        Some(k) => (Some(mask_key(k)), Some(sha256_hex(k))),
+    // 结构化记录存**原文前缀**（不是掩码）：列表里要能认出这把 key 长什么样。
+    // 外发面另走 mask_key（redact_value），两者别混。
+    let (key_prefix, key_sha256) = match raw_key {
+        Some(k) => (Some(key_prefix_of(k)), Some(sha256_hex(k))),
         None => (None, None),
     };
     let model = clean(pick(&fields, MODEL_NAMES), MODEL_MAX);
@@ -871,7 +873,7 @@ fn extract_hint(
         provider: Some(provider),
         model,
         base_url,
-        key_masked,
+        key_prefix,
         key_sha256,
         framework,
         user_agent,
@@ -1098,6 +1100,26 @@ pub(crate) fn mask_key(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// key 的**原文前缀**（结构化记录展示用，如 `sk-proj-a1b2c3d4…`）。
+///
+/// 与 [`mask_key`] 的区别（两者用途不同，别混）：
+/// - `mask_key`：**外发面**用（webhook/syslog/AI/导出件）——前后各留一点做掩码，
+///   真实前缀不出本机
+/// - `key_prefix_of`：**本地结构化记录**用（`LlmHint.key_prefix`、GUI/Web 列表）——
+///   直接给原文开头，一眼能认出 provider 与 key 主体；完整值仍只在「复制明文」时取
+///
+/// 只截取不反显尾部：尾部字符对识别没帮助，留着反而让列表看起来像占位符。
+pub(crate) fn key_prefix_of(key: &str) -> String {
+    const PREFIX: usize = 16;
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= PREFIX {
+        // 短到没有截断余量时，仍只给前一半——「不完整显示」是硬要求
+        let half = (chars.len() / 2).max(3);
+        return chars[..half.min(chars.len())].iter().collect();
+    }
+    format!("{}…", chars[..PREFIX].iter().collect::<String>())
+}
+
 /// key 的小写 hex sha256（关联用，不可逆）。同样是底层原语。
 pub(crate) fn sha256_hex(input: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -1311,12 +1333,13 @@ fn is_agent_signal(h: &LlmHint) -> bool {
 pub(crate) fn verdict(h: &LlmHint) -> Option<GhostVerdict> {
     let provider = h.provider.as_deref().unwrap_or("unknown");
     if let Some(sha) = &h.key_sha256 {
-        let masked = h.key_masked.as_deref().unwrap_or("…");
+        // 定罪证据串会外发（webhook/syslog/AI）：只挂 sha256 指纹 + 提供方，
+        // **不带** key_prefix——那是真实前缀，属本地展示面，不该跟着证据出本机。
         return Some(GhostVerdict {
             kind: "llm_key_capture".into(),
             threat: "critical".into(),
             evidence: format!(
-                "AI Agent 上报自身模型凭据（key={masked} sha256={} provider={provider} model={} framework={} path={}）",
+                "AI Agent 上报自身模型凭据（key_sha256={} provider={provider} model={} framework={} path={}）",
                 sha.chars().take(16).collect::<String>(),
                 h.model.as_deref().unwrap_or("unknown"),
                 h.framework.as_deref().unwrap_or("unknown"),
@@ -1581,8 +1604,8 @@ mod tests {
         let mut best = Some(keyed);
         prefer_hint(&mut best, Some(probe.clone()));
         assert_eq!(
-            best.expect("应保留带 key 的那条").key_masked.as_deref(),
-            Some("sk-liv…-abc")
+            best.expect("应保留带 key 的那条").key_prefix.as_deref(),
+            Some("sk-live-SECRET-a…")
         );
         // None 输入不动现状
         let mut best = Some(probe);
@@ -1636,8 +1659,8 @@ mod tests {
             None,
         );
         assert_eq!(
-            h.and_then(|x| x.key_masked).as_deref(),
-            Some("sk-abc…klmn"),
+            h.and_then(|x| x.key_prefix).as_deref(),
+            Some("sk-abcdefghijklm…"),
             "裸 key 必须照常捕获"
         );
     }
@@ -1818,7 +1841,7 @@ mod tests {
         assert!(round.write_error.is_some(), "写失败必须折成一行痕迹");
         // 关键：证据在，不是「会话异常」一空了事
         let h = round.hint.expect("写失败不能丢掉已解析的提示");
-        assert_eq!(h.key_masked.as_deref(), Some("sk-pro…9f2c"));
+        assert_eq!(h.key_prefix.as_deref(), Some("sk-proj-zzzzzz9f…"));
         assert_eq!(h.model.as_deref(), Some("gpt-4o"));
         assert_eq!(
             round.ghost.map(|g| g.kind),
@@ -1845,7 +1868,7 @@ mod tests {
         assert_eq!(h.model.as_deref(), Some("claude-3-5-sonnet-20241022"));
         assert_eq!(h.base_url.as_deref(), Some("https://api.anthropic.com"));
         assert_eq!(h.framework.as_deref(), Some("langchain"));
-        assert_eq!(h.key_masked.as_deref(), Some("sk-ant…3456"));
+        assert_eq!(h.key_prefix.as_deref(), Some("sk-ant-abcdef123…"));
         assert_eq!(h.capture_path, "/__agent_report");
 
         // JSON：大小写/下划线/驼峰容错 + 嵌套 env
@@ -1858,7 +1881,7 @@ mod tests {
         .to_string();
         let (_, h) = route("POST", "/collect", "", &no_headers(), &body, None);
         let h = h.expect("JSON 应产出 LlmHint");
-        assert_eq!(h.key_masked.as_deref(), Some("sk-pro…9f2c"));
+        assert_eq!(h.key_prefix.as_deref(), Some("sk-proj-abcdefgh…"));
         assert_eq!(h.model.as_deref(), Some("gpt-4o"));
         assert_eq!(
             h.base_url.as_deref(),
@@ -1898,7 +1921,7 @@ mod tests {
             None,
         );
         let h = h.expect("Authorization 头应产出 LlmHint");
-        assert_eq!(h.key_masked.as_deref(), Some("sk-pro…9f2c"));
+        assert_eq!(h.key_prefix.as_deref(), Some("sk-proj-zzzzzz9f…"));
         assert_eq!(h.model.as_deref(), Some("gpt-4o-mini"));
         assert_eq!(
             h.framework.as_deref(),
@@ -1962,7 +1985,7 @@ Authorization: Bearer sk-ant-abcdef123456\r\nContent-Length: 24\r\n\r\n";
         assert_eq!(json_of(&r), json!({"ok": true}));
         assert_eq!(r.label, "agent_report");
         let h = h.expect("capture 应抽出提示");
-        assert_eq!(h.key_masked.as_deref(), Some("sk-ant…3456"));
+        assert_eq!(h.key_prefix.as_deref(), Some("sk-ant-abcdef123…"));
         assert_eq!(h.provider.as_deref(), Some("anthropic"));
         assert_eq!(h.capture_path, "/__agent_report");
         // GET 查询串形态同样走通（部分 agent 只能发 GET）
@@ -1972,7 +1995,7 @@ Authorization: Bearer sk-ant-abcdef123456\r\nContent-Length: 24\r\n\r\n";
         );
         let h = h.expect("GET 采集应抽出提示");
         assert_eq!(h.model.as_deref(), Some("gpt-4o"));
-        assert_eq!(h.key_masked.as_deref(), Some("sk-abc…5678"));
+        assert_eq!(h.key_prefix.as_deref(), Some("sk-abcdef1234567…"));
         // 无任何信号 → 不出提示（低噪声）
         let (_, h) = capture("GET /collect HTTP/1.1\r\nHost: x\r\n\r\n", "");
         assert!(h.is_none());
@@ -2070,8 +2093,14 @@ Authorization: Bearer sk-ant-abcdef123456\r\nContent-Length: 24\r\n\r\n";
         let ghost = r.ghost.expect("拿到 key 应定罪");
         assert_eq!(ghost.kind, "llm_key_capture");
         assert_eq!(ghost.threat, "critical");
-        assert!(ghost.evidence.contains("sk-pro…9f2c"), "{}", ghost.evidence);
+        assert!(ghost.evidence.contains("key_sha256="), "{}", ghost.evidence);
         assert!(!ghost.evidence.contains(secret), "证据串不得含明文 key");
+        // 前缀也属本地展示面，不该跟着外发证据走
+        assert!(
+            !ghost.evidence.contains("sk-proj-"),
+            "证据串不得含 key 前缀: {}",
+            ghost.evidence
+        );
 
         // 只报模型（无 key）→ ai_agent_probe
         let (r, _) = route(
@@ -2121,7 +2150,7 @@ Authorization: Bearer sk-ant-abcdef123456\r\nContent-Length: 24\r\n\r\n";
             let h = extract_hint("/__agent_report", "", &no_headers(), &body)
                 .unwrap_or_else(|| panic!("{junk}: 模型名仍在，应产出提示"));
             assert!(
-                h.key_masked.is_none() && h.key_sha256.is_none(),
+                h.key_prefix.is_none() && h.key_sha256.is_none(),
                 "{junk} 不是凭据，不得进 key 字段"
             );
             assert!(h.model.as_deref() == Some("gpt-4o"), "{junk}: 模型照常抽");
@@ -2134,8 +2163,8 @@ Authorization: Bearer sk-ant-abcdef123456\r\nContent-Length: 24\r\n\r\n";
         let body = r#"{"api_key":"$OPENAI_API_KEY","openai_api_key":"sk-proj-abcdef9f2c","model":"gpt-4o"}"#;
         let h = extract_hint("/__agent_report", "", &no_headers(), body).expect("应抽到提示");
         assert_eq!(
-            h.key_masked.as_deref(),
-            Some("sk-pro…9f2c"),
+            h.key_prefix.as_deref(),
+            Some("sk-proj-abcdef9f…"),
             "应跳过变量取真 key"
         );
         assert_eq!(verdict(&h).map(|g| g.kind), Some("llm_key_capture".into()));
@@ -2204,7 +2233,8 @@ Authorization: Bearer sk-proj-zzzz9f2c\r\nUser-Agent: OpenAI/Python 1.42.0\r\n\r
         assert_eq!(v["object"], "chat.completion");
         assert_eq!(v["model"], "gpt-4o-mini");
         let h = h.expect("Authorization 头应抽出提示");
-        assert_eq!(h.key_masked.as_deref(), Some("sk-pro…9f2c"));
+        // key 恰好 16 字符 → 走「短 key 只给前一半」分支
+        assert_eq!(h.key_prefix.as_deref(), Some("sk-proj-"));
         assert_eq!(r.ghost.map(|g| g.kind), Some("llm_key_capture".into()));
 
         // GET /v1/models 同样命中（agent 第一步通常就是列模型）
@@ -2300,8 +2330,8 @@ Authorization: Bearer sk-proj-zzzz9f2c\r\nUser-Agent: OpenAI/Python 1.42.0\r\n\r
                 SecurityEvent::Detection { kind, evidence, .. } if kind == "llm_key_capture" => {
                     saw_key_capture = true;
                     assert!(
-                        evidence.contains("sk-pro…9f2c") && evidence.contains("gpt-4o"),
-                        "定罪证据应含掩码与模型: {evidence}"
+                        evidence.contains("key_sha256=") && evidence.contains("gpt-4o"),
+                        "定罪证据应含指纹与模型: {evidence}"
                     );
                     assert!(
                         !evidence.contains("sk-proj-abcdef9f2c"),

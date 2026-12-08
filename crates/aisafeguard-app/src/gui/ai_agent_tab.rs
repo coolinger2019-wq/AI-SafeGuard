@@ -5,7 +5,7 @@
 //! 展示那次「自曝」。数据源是 store 里带 `llm_hint` 的蜜罐命中，2 秒随缓存刷新
 //! （且只在停在本页时轮询，见 `gui/mod.rs` 的 Tab 门控）。
 //!
-//! 展示红线（plan §1.2）：只有 `key_masked`（`sk-pro…9f2c`）与 `key_sha256`
+//! 展示红线（plan §1.2）：只有 `key_prefix`（`sk-pro…9f2c`）与 `key_sha256`
 //! （不可逆指纹，跨事件关联同一 Agent 换 IP）。**页面任何位置都不出现明文 key**；
 //! 但要说清楚证据边界：原始明文按既有取证裁决保留在 payload 证据列里（受
 //! MAX_PAYLOAD 截断），是本地证据、不外发——见页面文案与 `forward.rs` 的
@@ -187,8 +187,8 @@ impl AisafeApp {
             egui::Label::new(body_text(t(
                 "这里展示发起自动化渗透的 AI Agent 自己的配置：它把本机蜜罐误当成可用的模型网关时，\
                  会带着 provider、模型名、base_url、API key 来调用诱饵端点，被诱饵 LLM 网关记下来。\
-                 正式结构化记录只存掩码 + sha256；原始明文仅存在于 payload 证据列（受截断限制），\
-                 按既有取证裁决保留，不外发。",
+                 正式结构化记录只存原文前缀 + sha256；完整明文仅存在于 payload 证据列（受截断限制），\
+                 按既有取证裁决保留，不外发。本机回环来源（127.0.0.1）的自检记录不计入。",
                 "Configurations leaked by autonomous pentest agents that mistook this honeypot for a \
                  usable model gateway: provider, model, base_url and the agent's own API key. \
                  Structured records keep only a masked key plus its sha256 fingerprint; the raw \
@@ -344,7 +344,7 @@ impl AisafeApp {
         ui.add_space(space::S);
         ui.add(
             egui::Label::new(caption(t(
-                "正式结构化记录与 /api/ai-agents 只出掩码 + sha256；明文原文只留在蜜罐 payload 证据列（本地、受截断），不外发。",
+                "正式结构化记录与 /api/ai-agents 只出原文前缀 + sha256；完整明文只留在蜜罐 payload 证据列（本地、受截断），不外发。",
                 "Structured records and /api/ai-agents expose only the masked key + sha256; plaintext survives only in the local honeypot payload evidence column (truncated) and is never sent outbound.",
             )))
             .wrap(),
@@ -410,7 +410,7 @@ fn capture_rows(ui: &mut egui::Ui, rows: &[LlmCaptureRow], selected: Option<i64>
                         (t("Provider", "Provider"), w.provider),
                         (t("模型", "Model"), w.model),
                         (t("base_url", "base_url"), w.base_url),
-                        (t("key 掩码", "Key (masked)"), w.key),
+                        (t("key", "Key"), w.key),
                         (t("sha256", "sha256"), w.sha),
                         (t("框架", "Framework"), w.framework),
                     ] {
@@ -436,7 +436,7 @@ fn capture_rows(ui: &mut egui::Ui, rows: &[LlmCaptureRow], selected: Option<i64>
                 ui.horizontal(|ui| {
                     for (h, width) in [
                         (t("Provider", "Provider"), compact.row2[0]),
-                        (t("key 掩码", "Key (masked)"), compact.row2[1]),
+                        (t("key", "Key"), compact.row2[1]),
                         (t("sha256", "sha256"), compact.row2[2]),
                         (t("框架", "Framework"), compact.row2[3]),
                     ] {
@@ -534,7 +534,7 @@ fn row_full(ui: &mut egui::Ui, cap: &LlmCaptureRow, w: &RowWidths) {
         // ⑥ key 掩码：唯一允许上屏的 key 形态
         cell(ui, w.key, |ui| {
             ui.add(
-                egui::Label::new(mono_text(or_dash(cap.key_masked.as_deref())).color(warn()))
+                egui::Label::new(mono_text(or_dash(cap.key_prefix.as_deref())).color(warn()))
                     .truncate(),
             );
         });
@@ -585,7 +585,7 @@ fn row_compact(ui: &mut egui::Ui, cap: &LlmCaptureRow, w: &CompactWidths) {
         });
         cell(ui, w.row2[1], |ui| {
             ui.add(
-                egui::Label::new(mono_text(or_dash(cap.key_masked.as_deref())).color(warn()))
+                egui::Label::new(mono_text(or_dash(cap.key_prefix.as_deref())).color(warn()))
                     .truncate(),
             );
         });
@@ -663,8 +663,8 @@ fn detail_panel(ui: &mut egui::Ui, cap: &LlmCaptureRow) -> Option<CopyAction> {
             // 向 Console 取一次（服务端每次取用都写审计日志）。
             field(
                 ui,
-                t("key 掩码", "Key (masked)"),
-                or_dash(cap.key_masked.as_deref()),
+                t("key 前缀", "Key prefix"),
+                or_dash(cap.key_prefix.as_deref()),
             );
             ui.label(caption("sha256").color(text_dim()).strong());
             ui.add(egui::Label::new(mono_text(or_dash(cap.key_sha256.as_deref()))).wrap());
@@ -680,7 +680,7 @@ fn detail_panel(ui: &mut egui::Ui, cap: &LlmCaptureRow) -> Option<CopyAction> {
                 copy = cap.key_sha256.clone().map(CopyAction::Sha);
             }
             // 复制明文 key：仅当这条确实捕获到 key 时才给按钮（没 key 的命中没必要点）
-            if cap.key_masked.is_some()
+            if cap.key_prefix.is_some()
                 && ui
                     .add(egui::Button::new(
                         RichText::new(t("复制明文 key", "Copy plaintext key"))

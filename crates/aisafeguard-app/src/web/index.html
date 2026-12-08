@@ -188,8 +188,9 @@
 
     <div id="tab-aiagent" hidden>
       <p class="hint" style="margin-bottom:10px">
-        自动化渗透的 AI Agent 把自己的模型网关配置交给了蜜罐。结构化记录只存掩码 + sha256；
-        明文仅在 payload 证据列，点「复制 key」按需取用（每次取用写审计日志）。
+        自动化渗透的 AI Agent 把自己的模型网关配置交给了蜜罐。结构化记录只存原文前缀 + sha256；
+        完整明文仅在 payload 证据列，点「复制 key」按需取用（每次取用写审计日志）。
+        本机回环来源（127.0.0.1）的自检记录不计入。
       </p>
       <div id="aiagent-body"></div>
     </div>
@@ -972,7 +973,7 @@ async function refreshAiAgent() {
       '<td class="mono">' + esc(src) + '</td>' +
       '<td class="mono"' + (prov ? ' title="provider: ' + esc(prov) + '"' : '') + '>' + esc(c.model || '—') + '</td>' +
       '<td class="mono cut" title="' + esc(c.base_url || '') + '">' + (c.base_url ? esc(c.base_url) : '—') + '</td>' +
-      '<td class="mono">' + esc(c.key_masked || '—') + '</td>' +
+      '<td class="mono">' + esc(c.key_prefix || '—') + '</td>' +
       '<td class="mono" title="' + esc(sha) + '">' + esc(sha ? sha.slice(0, 8) : '—') + '</td>' +
       '<td' + (prov ? ' title="provider: ' + esc(prov) + '"' : '') + '>' + esc(c.framework || '—') + '</td>' +
       '<td class="nowrap"><button class="act ghost"' + btnStyle + ' data-key-id="' + esc(c.event_id) + '">复制 key</button> ' +
@@ -981,7 +982,7 @@ async function refreshAiAgent() {
   }).join('');
   setHtml('aiagent', box, head +
     '<table><tr><th>' + t('时间') + '</th><th>' + t('来源') + '</th><th>' + t('模型') + '</th>' +
-    '<th>base_url</th><th>key 掩码</th><th>sha256</th><th>' + t('框架') + '</th><th>' + t('操作') + '</th></tr>' +
+    '<th>base_url</th><th>key</th><th>sha256</th><th>' + t('框架') + '</th><th>' + t('操作') + '</th></tr>' +
     (body || '<tr><td colspan="8" class="hint">尚未捕获到 AI Agent。开启 <span class="mono">[honeypot.ai_agent]</span> 后，Agent 探测时会出现在这里。</td></tr>') +
     '</table>');
 }

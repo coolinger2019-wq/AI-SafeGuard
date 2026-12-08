@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(r.body, br#"{"ok":true}"#.to_vec());
         let h = h.expect("采集门面应抽出提示");
         assert_eq!(h.model.as_deref(), Some("gpt-4o"));
-        assert_eq!(h.key_masked.as_deref(), Some("sk-pro…9f2c"));
+        assert_eq!(h.key_prefix.as_deref(), Some("sk-proj-"));
         assert_eq!(llmapi::mask_key("sk-proj-abc9f2c"), "sk-pro…9f2c");
         assert_eq!(llmapi::sha256_hex("abc").len(), 64);
     }

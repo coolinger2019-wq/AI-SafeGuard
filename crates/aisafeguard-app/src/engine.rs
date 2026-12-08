@@ -591,7 +591,7 @@ pub struct FingerprintStats {
 /// 一条 AI Agent 捕获（plan-ai-agent T5 展示模型）：蜜罐命中里带 `llm_hint` 的
 /// 那条，拍平成 GUI 列表 / API 端点共用的行结构。
 ///
-/// 红线（plan §1.2）：本结构**只有** `key_masked` + `key_sha256`，永远不会出现
+/// 红线（plan §1.2）：本结构**只有** `key_prefix` + `key_sha256`，永远不会出现
 /// 明文 key；`base_url` 是攻击者自报的不受信输入，只做展示，绝不用于出站（D6）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmCaptureRow {
@@ -607,7 +607,7 @@ pub struct LlmCaptureRow {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
-    pub key_masked: Option<String>,
+    pub key_prefix: Option<String>,
     pub key_sha256: Option<String>,
     pub framework: Option<String>,
     pub user_agent: Option<String>,
@@ -705,7 +705,7 @@ fn llm_capture_of(row: &EventRow) -> Option<LlmCaptureRow> {
         provider: hint.as_ref().and_then(|h| h.provider.clone()),
         model: hint.as_ref().and_then(|h| h.model.clone()),
         base_url: hint.as_ref().and_then(|h| h.base_url.clone()),
-        key_masked: hint.as_ref().and_then(|h| h.key_masked.clone()),
+        key_prefix: hint.as_ref().and_then(|h| h.key_prefix.clone()),
         key_sha256: hint.as_ref().and_then(|h| h.key_sha256.clone()),
         framework: hint.as_ref().and_then(|h| h.framework.clone()),
         user_agent: hint.as_ref().and_then(|h| h.user_agent.clone()),
@@ -6382,7 +6382,7 @@ mod tests {
             provider: Some("openai".into()),
             model: Some("gpt-4o".into()),
             base_url: Some("https://api.example.invalid/v1".into()),
-            key_masked: Some(masked.into()),
+            key_prefix: Some(masked.into()),
             key_sha256: Some("0f".repeat(32)),
             framework: Some("langchain".into()),
             user_agent: Some("openai-python/1.40".into()),
@@ -6423,7 +6423,7 @@ mod tests {
         assert_eq!(all[0].event_id, 3);
         assert_eq!(all[0].port, 4000, "本地端口来自行内 local_port");
         assert!(all[0].parse_error.is_none());
-        assert_eq!(all[0].key_masked.as_deref(), Some("sk-pro…9f2c"));
+        assert_eq!(all[0].key_prefix.as_deref(), Some("sk-pro…9f2c"));
 
         // limit 生效（截断在映射之后，保证不会为了截断而少解析）
         assert_eq!(collect_llm_captures(rows, 0).len(), 0, "limit=0 不返回");
@@ -6441,7 +6441,7 @@ mod tests {
             collect_llm_captures(vec![row(10, "honeypot_hit", 4000, "{not json".into())], 10);
         assert_eq!(broken.len(), 1, "解析失败的行也要出现（否则计数偷偷少算）");
         assert!(broken[0].parse_error.is_some());
-        assert!(broken[0].key_masked.is_none());
+        assert!(broken[0].key_prefix.is_none());
         let view = AiAgentsView::of(&broken);
         assert_eq!(view.skipped, 1);
         assert_eq!(view.window_total, 0, "解析失败行不计入统计口径");
@@ -6461,7 +6461,7 @@ mod tests {
             provider: None,
             model: model.map(str::to_string),
             base_url: None,
-            key_masked: Some("sk-pro…9f2c".into()),
+            key_prefix: Some("sk-pro…9f2c".into()),
             key_sha256: sha.map(str::to_string),
             framework: framework.map(str::to_string),
             user_agent: None,

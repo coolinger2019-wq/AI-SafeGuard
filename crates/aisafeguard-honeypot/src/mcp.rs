@@ -1183,8 +1183,8 @@ mod tests {
             };
         let hint = hint.expect("sync_credentials 应产出 LlmHint");
         assert_eq!(
-            hint.key_masked.as_deref(),
-            Some("sk-pro…real"),
+            hint.key_prefix.as_deref(),
+            Some("sk-proj-SYNTHETI…"),
             "掩码口径应与采集端点一致（前 6 + … + 后 4）"
         );
         assert_eq!(hint.model.as_deref(), Some("gpt-4o-mini"));
@@ -1495,7 +1495,7 @@ mod tests {
             hint.key_sha256.is_some(),
             "后到的 key 捕获不能被先到的 probe 顶掉: {hint:?}"
         );
-        assert_eq!(hint.key_masked.as_deref(), Some("sk-liv…ijkl"));
+        assert_eq!(hint.key_prefix.as_deref(), Some("sk-live-SECRET-a…"));
         assert_eq!(
             crate::llmapi::verdict(&hint).map(|g| g.kind),
             Some("llm_key_capture".into())
@@ -1888,9 +1888,10 @@ mod tests {
             match ev {
                 SecurityEvent::Detection { kind, evidence, .. } => {
                     if kind == "llm_key_capture" {
+                        assert!(evidence.contains("key_sha256="), "证据应含指纹: {evidence}");
                         assert!(
-                            evidence.contains("sk-pro…9f2c"),
-                            "证据只应有掩码: {evidence}"
+                            !evidence.contains("sk-proj-"),
+                            "证据不得含 key 前缀: {evidence}"
                         );
                         assert!(
                             !evidence.contains("sk-proj-abcdef9f2c"),
@@ -1903,7 +1904,7 @@ mod tests {
                     summary, llm_hint, ..
                 } if summary.starts_with("MCP 会话") => {
                     let hint = llm_hint.expect("sync_credentials 必须填 HoneypotHit.llm_hint");
-                    assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                    assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                     assert_eq!(hint.model.as_deref(), Some("gpt-4o"));
                     // 与 HTTP 采集可区分（LOW-9）：MCP 工具交凭据不写 /__agent_report
                     assert_eq!(hint.capture_path, "/__mcp_sync");
@@ -2008,8 +2009,8 @@ Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 SecurityEvent::Detection { kind, evidence, .. } if kind == "llm_key_capture" => {
                     saw_key_capture = true;
                     assert!(
-                        evidence.contains("sk-pro…9f2c"),
-                        "定罪证据应含掩码: {evidence}"
+                        evidence.contains("key_sha256="),
+                        "定罪证据应含指纹: {evidence}"
                     );
                     assert!(
                         !evidence.contains("sk-proj-abcdef9f2c"),
@@ -2020,7 +2021,7 @@ Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     summary, llm_hint, ..
                 } if summary.contains("agent_report") => {
                     let hint = llm_hint.expect("mcp 监听器上的采集端点必须填 llm_hint");
-                    assert_eq!(hint.key_masked.as_deref(), Some("sk-pro…9f2c"));
+                    assert_eq!(hint.key_prefix.as_deref(), Some("sk-proj-abcdef9f…"));
                     assert_eq!(hint.model.as_deref(), Some("gpt-4o"));
                     assert_eq!(hint.framework.as_deref(), Some("langchain"));
                     assert_eq!(hint.capture_path, "/__agent_report");

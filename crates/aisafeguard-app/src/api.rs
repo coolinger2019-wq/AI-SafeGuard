@@ -1400,7 +1400,7 @@ fn ai_agents_limit(requested: Option<u32>) -> u32 {
 /// GET /api/ai-agents（plan-ai-agent T5）：AI Agent 捕获列表（蜜罐里带 `llm_hint`
 /// 的命中），供远程控制台与脚本消费。
 ///
-/// 红线 §1.2：响应只有 `key_masked`（`sk-pro…9f2c`）+ `key_sha256`（不可逆指纹），
+/// 红线 §1.2：响应只有 `key_prefix`（`sk-pro…9f2c`）+ `key_sha256`（不可逆指纹），
 /// **绝不含明文 key，也不含 payload**——payload 里可能带攻击者回传的原文，
 /// 要看待证据走 /api/events（本地回环 + Bearer 同口径）。
 async fn ai_agents(State(s): State<AppState>, Query(q): Query<AiAgentsQuery>) -> Response {
@@ -1499,7 +1499,7 @@ mod ai_agents_tests {
                     provider: Some("openai".into()),
                     model: Some("gpt-4o".into()),
                     base_url: Some("https://api.example.invalid/v1".into()),
-                    key_masked: Some("sk-pro…9f2c".into()),
+                    key_prefix: Some("sk-pro…9f2c".into()),
                     key_sha256: Some("c0ffee".repeat(10) + "abcd"),
                     framework: Some("langchain".into()),
                     user_agent: Some("openai-python/1.40".into()),
@@ -1534,7 +1534,7 @@ mod ai_agents_tests {
             c.base_url.as_deref(),
             Some("https://api.example.invalid/v1")
         );
-        assert_eq!(c.key_masked.as_deref(), Some("sk-pro…9f2c"));
+        assert_eq!(c.key_prefix.as_deref(), Some("sk-pro…9f2c"));
         assert_eq!(c.key_sha256.as_deref().map(str::len), Some(64));
         assert_eq!(c.framework.as_deref(), Some("langchain"));
         assert_eq!(c.user_agent.as_deref(), Some("openai-python/1.40"));
@@ -1575,7 +1575,7 @@ mod ai_agents_tests {
                 "capture_path",
                 "event_id",
                 "framework",
-                "key_masked",
+                "key_prefix",
                 "key_sha256",
                 "listener",
                 "model",
@@ -1606,7 +1606,7 @@ mod ai_agents_tests {
                         provider: Some("openai".into()),
                         model: Some(format!("gpt-4o-{i}")),
                         base_url: None,
-                        key_masked: None,
+                        key_prefix: None,
                         key_sha256: None,
                         framework: None,
                         user_agent: None,
@@ -1703,7 +1703,7 @@ mod ai_agents_tests {
                         provider: Some("openai".into()),
                         model: Some("gpt-4o".into()),
                         base_url: None,
-                        key_masked: Some("sk-pro…9f2c".into()),
+                        key_prefix: Some("sk-pro…9f2c".into()),
                         key_sha256: Some("ab".repeat(32)),
                         framework: Some("langchain".into()),
                         user_agent: None,

@@ -913,7 +913,7 @@ async fn handle_conn(
             "AI Agent 捕获: provider={} model={} key={} framework={} path={}",
             hint.provider.as_deref().unwrap_or("unknown"),
             hint.model.as_deref().unwrap_or("unknown"),
-            hint.key_masked.as_deref().unwrap_or("-"),
+            hint.key_prefix.as_deref().unwrap_or("-"),
             hint.framework.as_deref().unwrap_or("unknown"),
             hint.capture_path
         );
@@ -1121,8 +1121,8 @@ Host: 127.0.0.1:8081\r\n\r\n",
                 && h.key_sha256.is_some()
             {
                 assert_eq!(
-                    h.key_masked.as_deref(),
-                    Some("sk-liv…9f2c"),
+                    h.key_prefix.as_deref(),
+                    Some("sk-live-BRANDNEW…"),
                     "新 key 必须被捕获"
                 );
                 assert!(

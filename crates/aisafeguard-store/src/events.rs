@@ -58,10 +58,18 @@ fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
 /// 命中的行全排一遍（13 万行实测 46ms + 临时 B 树），页面每 2 秒跑一次。
 /// `llm_hint` 只有蜜罐命中会写，所以不需要再带 `kind = 'honeypot_hit'`。
 fn llm_captures_sql() -> String {
+    // 排除本机回环来源：真实攻击不可能来自 127.0.0.1/::1，那里的捕获一定是
+    // 本机自检或端口转发回灌（例如装完随手 curl 一下验证诱饵）。把它们混进
+    // 「AI 攻击面」只会让运维者把自测 key 当成真捕获。
+    //
+    // 不删行：删事件会断哈希链（实测 verify-log 立刻报「第 N 条校验失败」），
+    // 链完整性比界面干净更重要——所以过滤放在查询层。
     format!(
         "SELECT {EVENT_COLUMNS} FROM events WHERE id IN \
          (SELECT id FROM events INDEXED BY idx_events_llm \
-          WHERE llm_hint <> '' ORDER BY id DESC LIMIT ?1) ORDER BY id DESC"
+          WHERE llm_hint <> '' \
+            AND remote_ip NOT IN ('127.0.0.1', '::1', '::ffff:127.0.0.1') \
+          ORDER BY id DESC LIMIT ?1) ORDER BY id DESC"
     )
 }
 
@@ -778,7 +786,7 @@ mod tests {
             provider: Some("openai".into()),
             model: Some("gpt-4o".into()),
             base_url: None,
-            key_masked: Some(masked.into()),
+            key_prefix: Some(masked.into()),
             key_sha256: Some("0f".repeat(32)),
             framework: None,
             user_agent: None,

@@ -27,8 +27,14 @@ pub struct LlmHint {
     pub model: Option<String>,
     /// 客户端自报的模型网关地址（只作证据，绝不发起请求）
     pub base_url: Option<String>,
-    /// 掩码后的 key：`sk-pro…9f2c`（长度 ≤12 时全掩码为 `…`）
-    pub key_masked: Option<String>,
+    /// key 的**原文前缀**（截断）：`sk-proj-a1b2c3d4…`。
+    ///
+    /// 历史字段名是 `key_masked`，值是"前 6 后 4"掩码（`sk-pro…9f2c`）——
+    /// 那种变形看不出这把 key 长什么样，反而不如直接给原文开头。现在只做
+    /// 前缀截断（不做尾部反显）：列表里一眼能认出 provider 与 key 主体，
+    /// 但拿不到完整值；完整值只在「复制明文」时按需向服务端取。
+    #[serde(alias = "key_masked")]
+    pub key_prefix: Option<String>,
     /// key 的小写 hex sha256（关联用）
     pub key_sha256: Option<String>,
     /// 由 UA/头/字段推断的 agent 框架（langchain / litellm / openai-python…）
