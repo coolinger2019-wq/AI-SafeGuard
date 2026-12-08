@@ -1083,6 +1083,17 @@ impl EngineHandle {
         Ok(collect_llm_captures(rows, limit as usize))
     }
 
+    /// 按需取某条 AI 捕获的**明文** key（仅供 `/api/ai-agents/{id}/key`）。
+    ///
+    /// 返回 `None` 表示：事件不存在 / 不是 AI 捕获命中 / payload 里没有可恢复的
+    /// 明文（头载体已被脱敏，明文从未落库）。调用方负责鉴权与审计。
+    pub fn llm_capture_plain_key(&self, id: i64) -> Result<Option<String>> {
+        let Some(payload) = self.store.llm_capture_payload(id)? else {
+            return Ok(None);
+        };
+        Ok(aisafeguard_honeypot::extract_plain_key(&payload))
+    }
+
     /// F500 组织面板数据（只读）。
     pub fn fed_panel(&self) -> FedPanel {
         let cfg = self.config();

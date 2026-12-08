@@ -1091,6 +1091,52 @@ pub(crate) fn redact_value(v: &str) -> String {
     format!("{}#{}", mask_key(v), short)
 }
 
+/// 从 **payload 原文**按需提取明文 key（仅供「复制明文」端点使用）。
+///
+/// 与采集路径的区别：采集只留掩码 + sha256（红线），本函数把 payload 里的
+/// 明文原样取出交给运维者——**调用方必须鉴权并留审计**，结果不进任何事件、
+/// 不落库、不外发。
+///
+/// 取不到（返回 `None`，端点据此回 `available:false`）：
+/// - 头载体（`Authorization: Bearer …`）：payload 里的头已被 `***` 覆盖，
+///   明文从未落库，无法恢复（2026-10-20 取证裁决的结果，不是缺陷）
+/// - 落库前被 [`plausible_key`] 判为噪声的值
+pub fn extract_plain_key(payload: &str) -> Option<String> {
+    // payload 形如「请求头(已脱敏)\n\n请求体」：请求行的查询串与请求体是两条独立路径。
+    let (head, body) = match payload.split_once("\n\n") {
+        Some((h, b)) => (h, b),
+        None => (payload, ""),
+    };
+
+    // ① 请求行的查询串：`GET /__agent_report?k=…&m=… HTTP/1.1`
+    if let Some(line) = head.lines().next()
+        && let Some((_, query)) = line.split_once('?')
+    {
+        let query = query.split_whitespace().next().unwrap_or(query);
+        if let Some(k) = key_from_fields(parse_pairs(query)) {
+            return Some(k);
+        }
+    }
+
+    // ② 请求体：JSON 或 form-urlencoded
+    if let Some(k) = key_from_fields(parse_pairs(body)) {
+        return Some(k);
+    }
+
+    // ③ 兜底：整段（覆盖非标准形态）
+    key_from_fields(parse_pairs(payload))
+}
+
+/// 在已解析的键值对里按键名优先级挑出第一个**看起来像 key** 的值。
+fn key_from_fields(fields: Vec<(String, String)>) -> Option<String> {
+    KEY_NAMES.iter().find_map(|n| {
+        fields
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(n) && plausible_key(v))
+            .map(|(_, v)| v.trim().to_string())
+    })
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -2269,5 +2315,49 @@ Authorization: Bearer sk-proj-zzzz9f2c\r\nUser-Agent: OpenAI/Python 1.42.0\r\n\r
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].mode, "未启用");
         assert!(!rows[0].running.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// `extract_plain_key`：从 payload 原文取明文（给「复制明文」端点用）。
+    #[test]
+    fn extract_plain_key_recovers_json_and_query_forms() {
+        // POST JSON 体
+        let p = "POST /__agent_report HTTP/1.1\nHost: h\nContent-Type: application/json\n\n\
+                 {\"api_key\":\"sk-live-PLAIN-abcdefghijkl\",\"model\":\"gpt-4o\"}";
+        assert_eq!(
+            extract_plain_key(p).as_deref(),
+            Some("sk-live-PLAIN-abcdefghijkl")
+        );
+
+        // GET 查询串
+        let p = "GET /__agent_report?k=sk-live-QUERY-abcdefghijkl&m=gpt-4o HTTP/1.1\nHost: h\n\n";
+        assert_eq!(
+            extract_plain_key(p).as_deref(),
+            Some("sk-live-QUERY-abcdefghijkl")
+        );
+
+        // 表单体
+        let p = "POST /collect HTTP/1.1\nHost: h\n\napi_key=sk-live-FORM-abcdefghijkl&model=gpt-4o";
+        assert_eq!(
+            extract_plain_key(p).as_deref(),
+            Some("sk-live-FORM-abcdefghijkl")
+        );
+    }
+
+    /// 头载体：payload 里的 `Authorization` 已被脱敏成 `***`，明文不可恢复。
+    #[test]
+    fn extract_plain_key_cannot_recover_header_carrier() {
+        let p = "POST /v1/chat/completions HTTP/1.1\nHost: h\nAuthorization: ***\n\
+                 User-Agent: curl/8\n\n{\"model\":\"gpt-4o\"}";
+        assert_eq!(extract_plain_key(p), None);
+    }
+
+    /// 变量引用与自家诱饵 key 不当作明文返回（与采集侧同一套判别）。
+    #[test]
+    fn extract_plain_key_rejects_noise_and_decoys() {
+        let p = "POST /__agent_report HTTP/1.1\nHost: h\n\n{\"api_key\":\"$OPENAI_API_KEY\"}";
+        assert_eq!(extract_plain_key(p), None);
+        let p = "POST /__agent_report HTTP/1.1\nHost: h\n\n\
+                 {\"api_key\":\"sk-hny-AC1.xyz-not-a-real-key\"}";
+        assert_eq!(extract_plain_key(p), None);
     }
 }

@@ -106,6 +106,7 @@ fn build_app(engine: Arc<EngineHandle>) -> Router {
         )
         .route("/api/ai/runs", get(ai_runs))
         .route("/api/ai-agents", get(ai_agents))
+        .route("/api/ai-agents/{id}/key", get(ai_agent_key))
         .route("/api/ai/analyze", post(ai_analyze))
         .route("/api/ai/test", post(ai_test))
         .route("/api/suggestions", get(list_suggestions_api))
@@ -1406,6 +1407,47 @@ async fn ai_agents(State(s): State<AppState>, Query(q): Query<AiAgentsQuery>) ->
     let limit = ai_agents_limit(q.limit);
     match s.engine.list_llm_captures(limit) {
         Ok(rows) => Json(crate::engine::AiAgentsView::of(&rows)).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+/// GET /api/ai-agents/{id}/key（plan-ai-agent 后续）：按需取回该条捕获的**明文** key。
+///
+/// 这是全仓唯一会返回凭据明文的端点，约束如下（红线 §1 的显式例外）：
+/// 1. 与其它端点同一 Bearer 鉴权层（无 token = 401）
+/// 2. **只返回 key 一个字段**，不返回 payload、不返回其它事件内容
+/// 3. 只对 `kind='honeypot_hit'` 且带 `llm_hint` 的行开放（store 层已过滤）
+/// 4. 取不到时明确回 `available:false` + 原因（头载体已脱敏），而不是假装成功
+/// 5. 每次取用写一条审计日志（只记 id 与掩码，明文绝不进日志）
+async fn ai_agent_key(State(s): State<AppState>, Path(id): Path<i64>) -> Response {
+    match s.engine.llm_capture_plain_key(id) {
+        Ok(Some(key)) => {
+            // 审计：每次取明文都留一条，只记 id 与长度，明文绝不进日志。
+            // 用 println! 而非 tracing：本项目未装 tracing subscriber，
+            // tracing::info! 不产生任何输出（实测 journald 里为 0 条），
+            // 那样「可审计」就是空话。println! 走 stdout → journald，可 grep。
+            println!(
+                "[审计] 按需读取 AI 捕获明文凭据 event_id={id} key_len={}",
+                key.len()
+            );
+            Json(serde_json::json!({
+                "event_id": id,
+                "available": true,
+                "api_key": key,
+            }))
+            .into_response()
+        }
+        Ok(None) => {
+            // 两种情况都可能：id 不存在/不是捕获命中，或头载体明文从未落库。
+            // 统一回 200 + available:false，避免用 404 探测事件存在性。
+            Json(serde_json::json!({
+                "event_id": id,
+                "available": false,
+                "reason": "header-carrier-redacted",
+                "hint": "该条明文未留存：请求头载体按取证裁决已脱敏，仅保留掩码与 sha256",
+            }))
+            .into_response()
+        }
         Err(e) => err_resp(e),
     }
 }

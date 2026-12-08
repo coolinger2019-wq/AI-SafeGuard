@@ -34,6 +34,8 @@ pub use http::{
     redact_credential_carriers,
 };
 pub use listener::{HoneypotHandle, ListenerState, start};
+/// 按需从 payload 取明文 key（「复制明文」端点用；调用方负责鉴权与审计）。
+pub use llmapi::extract_plain_key;
 
 /// AI Agent 采集入口（plan-ai-agent §3.2）住在 `llmapi`，`kind=http` / `kind=mcp` 的
 /// 会话直接调用它的纯函数（`capture` / `llm_route` / `is_capture_path`）：诱饵与采集

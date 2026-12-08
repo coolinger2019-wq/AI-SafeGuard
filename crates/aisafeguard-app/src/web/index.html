@@ -101,6 +101,15 @@
   #pol-msg.err  { display: block; color: var(--danger); background: rgba(255,77,79,.1); }
   .hint { color: var(--dim); font-size: 12.5px; }
   .toplist td { font-size: 12.5px; }
+  /* AI 攻击面（plan-ai-agent）：读取失败横幅只作用于本页根容器直接子级，
+     避免波及 .badge.err 这类靠顺序取胜的徽标样式。 */
+  #aiagent-body > .err { padding: 8px 12px; border-radius: 6px; color: var(--danger); background: rgba(255,77,79,.1); }
+  /* 本页列多（8 列），全局 th/td 是 6px 12px / 13px，收成 5px 8px / 12.5px
+     才在 1280 宽度内放得下——否则最后一列「操作」（复制 key）被挤出屏幕。 */
+  #aiagent-body table th, #aiagent-body table td { padding: 5px 8px; font-size: 12.5px; }
+  /* 长字段（base_url）截断显示，完整值在 title；操作列不换行保证按钮可点。 */
+  #aiagent-body td.cut { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #aiagent-body td.nowrap { white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -128,6 +137,7 @@
   <nav>
     <button data-tab="dash" class="on">仪表盘</button>
     <button data-tab="events">事件</button>
+    <button data-tab="aiagent">AI 攻击面</button>
     <button data-tab="prop">建议</button>
     <button data-tab="review">评审</button>
     <button data-tab="fw">防火墙</button>
@@ -174,6 +184,14 @@
         <label style="margin-left:16px"><input type="checkbox" id="ev-pause"> <span data-i18n="暂停刷新">暂停刷新</span></label>
       </p>
       <table id="ev"></table>
+    </div>
+
+    <div id="tab-aiagent" hidden>
+      <p class="hint" style="margin-bottom:10px">
+        自动化渗透的 AI Agent 把自己的模型网关配置交给了蜜罐。结构化记录只存掩码 + sha256；
+        明文仅在 payload 证据列，点「复制 key」按需取用（每次取用写审计日志）。
+      </p>
+      <div id="aiagent-body"></div>
     </div>
 
     <div id="tab-prop" hidden>
@@ -466,7 +484,7 @@ function buildPrefSelectors(container) {
 }
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem(TK_KEY) || '';
-let evTimer = null, dashTimer = null, propTimer = null, fwTimer = null, cfgDirty = false;
+let evTimer = null, dashTimer = null, propTimer = null, fwTimer = null, aiagentTimer = null, cfgDirty = false;
 let lastPropRows = [];
 // 服务端筛选 + 游标翻页（T2c）：propRows 为已加载的累积列表，游标取最后一条 id；
 // propFilter 记录列表对应的筛选值（切换即重置），propNoMore 表示已无更早数据。
@@ -588,6 +606,8 @@ function enterApp() {
   dashTimer = setInterval(refreshDash, 3000);
   evTimer = setInterval(refreshEvents, 3000);
   propTimer = setInterval(refreshProp, 3000);
+  // AI 攻击面：5 秒轮询，但函数内部先判 tab 可见（不可见不发请求）
+  aiagentTimer = setInterval(refreshAiAgent, 5000);
   fwTimer = setInterval(refreshFw, 3000);
 }
 function logout() {
@@ -612,16 +632,17 @@ $('logout').onclick = logout;
 document.querySelectorAll('nav button').forEach((b) => {
   b.onclick = () => {
     document.querySelectorAll('nav button').forEach((x) => x.classList.toggle('on', x === b));
-    ['dash', 'events', 'prop', 'review', 'fw', 'cfg'].forEach((t) => { $('tab-' + t).hidden = t !== b.dataset.tab; });
+    ['dash', 'events', 'aiagent', 'prop', 'review', 'fw', 'cfg'].forEach((t) => { $('tab-' + t).hidden = t !== b.dataset.tab; });
     if (b.dataset.tab === 'cfg' && !$('cfg').dataset.loaded) loadCfg();
     if (b.dataset.tab === 'events') refreshEvents(); // 别等下个轮询周期
+    if (b.dataset.tab === 'aiagent') refreshAiAgent();
 if (b.dataset.tab === 'review') loadSuggestions();
     if (b.dataset.tab === 'prop') refreshProp();
     if (b.dataset.tab === 'fw') refreshFw();
   };
 });
 
-function stopTimers() { clearInterval(dashTimer); clearInterval(evTimer); clearInterval(propTimer); clearInterval(fwTimer); }
+function stopTimers() { clearInterval(dashTimer); clearInterval(evTimer); clearInterval(propTimer); clearInterval(fwTimer); clearInterval(aiagentTimer); }
 
 /* ---------- 仪表盘 ---------- */
 // 已封禁徽标（F793 配套）：带来源与剩余时间——「同目标已封禁」不再是无来源的
@@ -762,6 +783,14 @@ $('topips').addEventListener('click', (e) => {
   paintGeo(ip); // 展开本身不查询
 });
 
+// AI 攻击面：事件委托绑在容器上——轮询会重绘按钮，直接绑按钮会随重绘丢失监听
+$('aiagent-body').addEventListener('click', (e) => {
+  const kb = e.target.closest('button[data-key-id]');
+  if (kb) { copyAgentKey(kb.dataset.keyId, kb); return; }
+  const sb = e.target.closest('button[data-sha]');
+  if (sb) { copyAgentSha(sb); return; }
+});
+
 document.querySelectorAll('button[data-op]').forEach((b) => {
   b.onclick = async () => {
     const op = b.dataset.op;
@@ -877,9 +906,122 @@ function appendPropRows(rows) {
   const seen = new Set(propRows.map((p) => p.id));
   return propRows.concat(rows.filter((p) => !seen.has(p.id))).slice(0, PROP_MAX);
 }
+// ===== AI 攻击面（plan-ai-agent）=====
+// 短时间戳（`12-08 07:29`）：表格里完整日期太占宽，完整值放 title。
+function fmtTsShort(ts) {
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+// 复制到剪贴板：优先异步剪贴板，回退 execCommand。
+// navigator.clipboard 只在安全上下文（HTTPS / localhost）存在——经 SSH 隧道走
+// 127.0.0.1 时可用，直连 http://<VPS IP>:端口 时不存在，必须回退，否则「复制」
+// 在这类部署下静默失效。
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-1000px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    if (!document.execCommand('copy')) throw new Error('浏览器拒绝了复制操作');
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
+
+async function refreshAiAgent() {
+  if ($('tab-aiagent').hidden) return; // 只在当前 tab 可见时刷新
+  const box = $('aiagent-body');
+  let d;
+  try {
+    d = await api('/api/ai-agents?limit=200');
+  } catch (e) {
+    // 失败 ≠ 没被探测：显式横幅，不走空态
+    setHtml('aiagent', box, '<div class="err">读取失败：' + esc(e.message) + '（不代表没有探测）</div>');
+    return;
+  }
+  const rows = d.captures || [];
+  const skipped = d.skipped || 0;
+  const head =
+    '<div class="cards" style="margin-bottom:8px">' +
+      statCard('捕获数', esc(d.window_total ?? rows.length)) +
+      statCard('独立 key', esc(d.unique_keys ?? 0)) +
+      statCard('模型种数', esc(Object.keys(d.models || {}).length)) +
+      statCard('框架种数', esc(Object.keys(d.frameworks || {}).length)) +
+    '</div>' +
+    '<p class="hint" style="margin-bottom:8px">统计口径：最近 200 条内' +
+      (skipped ? '（另有 ' + skipped + ' 条不可解析已跳过）' : '') + '</p>';
+  const btnStyle = ' style="padding:2px 10px;font-size:11.5px"';
+  // 8 列（Provider 并入模型/框架的 title）：9 列在 1280 宽下会把「操作」列挤出屏幕，
+  // 而「复制 key」正是本页的核心入口，不能要求用户横向滚动才看得到。
+  const body = rows.map((c) => {
+    const sha = c.key_sha256 || '';
+    const src = (c.remote_ip || '') + (c.remote_port ? ':' + c.remote_port : '');
+    const prov = c.provider || '';
+    return '<tr>' +
+      '<td class="mono hint" title="' + esc(fmtTs(c.ts)) + '">' + esc(fmtTsShort(c.ts)) + '</td>' +
+      '<td class="mono">' + esc(src) + '</td>' +
+      '<td class="mono"' + (prov ? ' title="provider: ' + esc(prov) + '"' : '') + '>' + esc(c.model || '—') + '</td>' +
+      '<td class="mono cut" title="' + esc(c.base_url || '') + '">' + (c.base_url ? esc(c.base_url) : '—') + '</td>' +
+      '<td class="mono">' + esc(c.key_masked || '—') + '</td>' +
+      '<td class="mono" title="' + esc(sha) + '">' + esc(sha ? sha.slice(0, 8) : '—') + '</td>' +
+      '<td' + (prov ? ' title="provider: ' + esc(prov) + '"' : '') + '>' + esc(c.framework || '—') + '</td>' +
+      '<td class="nowrap"><button class="act ghost"' + btnStyle + ' data-key-id="' + esc(c.event_id) + '">复制 key</button> ' +
+      '<button class="act ghost"' + btnStyle + ' data-sha="' + esc(sha) + '"' + (sha ? '' : ' disabled') + '>sha256</button></td>' +
+      '</tr>';
+  }).join('');
+  setHtml('aiagent', box, head +
+    '<table><tr><th>' + t('时间') + '</th><th>' + t('来源') + '</th><th>' + t('模型') + '</th>' +
+    '<th>base_url</th><th>key 掩码</th><th>sha256</th><th>' + t('框架') + '</th><th>' + t('操作') + '</th></tr>' +
+    (body || '<tr><td colspan="8" class="hint">尚未捕获到 AI Agent。开启 <span class="mono">[honeypot.ai_agent]</span> 后，Agent 探测时会出现在这里。</td></tr>') +
+    '</table>');
+}
+
+// 按需取明文 key：后端只对这一条返回 key，且每次取用写审计日志
+async function copyAgentKey(eventId, btn) {
+  btn.disabled = true;
+  try {
+    const r = await api('/api/ai-agents/' + encodeURIComponent(eventId) + '/key');
+    if (r.available && r.api_key) {
+      await copyText(r.api_key);
+      toast('API key 已复制');
+    } else {
+      toast('该条明文未留存：' + (r.reason === 'header-carrier-redacted'
+        ? '请求头载体按取证裁决已脱敏，仅保留掩码与 sha256'
+        : (r.hint || '无明文')));
+    }
+  } catch (e) {
+    toast('取明文失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function copyAgentSha(btn) {
+  const sha = btn.dataset.sha || '';
+  if (!sha) return;
+  btn.disabled = true;
+  try {
+    await copyText(sha);
+    toast('sha256 已复制');
+  } catch (e) {
+    toast('复制失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // force=true：显式切换筛选时即使「暂停刷新」也立即拉取（暂停只停自动轮询）
-async function refreshProp(force = false) {
-  const f = $('prop-status').value;
+async function refreshProp(force = false) {  const f = $('prop-status').value;
   // 筛选变化：先重置内部列表/游标（暂停或隐藏时也必须重置，避免旧筛选行被
   // 「加载更多」续拉混合），并立即渲染空/加载态
   if (f !== propFilter) {

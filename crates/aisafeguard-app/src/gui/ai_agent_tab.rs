@@ -172,6 +172,11 @@ fn columns_available(ui: &egui::Ui) -> f32 {
 impl AisafeApp {
     pub(crate) fn ai_agent_ui(&mut self, ui: &mut egui::Ui) {
         // ---------- 标题与说明 ----------
+        // 右侧留呼吸空间：窗口最大化时窗口边框可能略宽于屏幕（实测 1294px 屏宽 1280px），
+        // 内容一旦贴满 available_width，最右一列与说明文字的折行末字会被屏幕边缘裁掉。
+        // 统一收一点宽度，`Label::wrap()` 也会按这个宽度折行。
+        let content_w = (ui.available_width() - space::S).max(320.0);
+        ui.set_max_width(content_w);
         ui.label(
             RichText::new(t("AI 攻击面", "AI Attack Surface"))
                 .size(type_scale::TITLE)
@@ -214,31 +219,39 @@ impl AisafeApp {
         } else {
             format!("最近 {AI_AGENT_LIST_LIMIT} 条内")
         };
+        // 窗口口径只声明一次：四张卡各带一遍后缀会把卡片撑宽，
+        // 1280 宽下第四张卡直接被右侧裁掉（实测）。卡片标题保持短。
+        ui.label(
+            RichText::new(format!("{}：{window}", t("统计口径", "Counting window")))
+                .size(type_scale::CAPTION)
+                .color(text_dim()),
+        );
+        ui.add_space(space::XS);
         ui.horizontal_wrapped(|ui| {
             card(
                 ui,
-                &format!("{} · {window}", t("捕获数", "Captures")),
+                t("捕获数", "Captures"),
                 &view.window_total.to_string(),
                 accent(),
             );
             ui.add_space(space::M);
             card(
                 ui,
-                &format!("{} · {window}", t("独立 key", "Unique keys")),
+                t("独立 key", "Unique keys"),
                 &view.unique_keys.to_string(),
                 warn(),
             );
             ui.add_space(space::M);
             card(
                 ui,
-                &format!("{} · {window}", t("模型种数", "Model types")),
+                t("模型种数", "Model types"),
                 &view.models.len().to_string(),
                 ok(),
             );
             ui.add_space(space::M);
             card(
                 ui,
-                &format!("{} · {window}", t("框架种数", "Framework types")),
+                t("框架种数", "Framework types"),
                 &view.frameworks.len().to_string(),
                 purple(),
             );

@@ -448,6 +448,31 @@ impl Store {
 
     /// 修剪过期事件。删除会断链——只做整段修剪，并把断点行的 prev_hash 置空，
     /// 校验器把 prev_hash = '' 的行视为新链起点。
+    /// 按事件 id 取 **AI 捕获命中**的 payload 原文（供「按需查看明文凭据」端点使用）。
+    ///
+    /// 只返回 `kind='honeypot_hit'` 且 `llm_hint` 非空的行——普通事件没有
+    /// 「明文凭据」语义，不允许借此端点读出任意事件的 payload。
+    /// 不存在/不匹配一律 `None`（端点侧统一回 404，不区分原因以免探测）。
+    pub fn llm_capture_payload(&self, id: i64) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT payload FROM events \
+                 WHERE id = ?1 AND kind = 'honeypot_hit' AND llm_hint <> ''",
+            )
+            .map_err(|e| Error::Store(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![id])
+            .map_err(|e| Error::Store(e.to_string()))?;
+        match rows.next().map_err(|e| Error::Store(e.to_string()))? {
+            Some(r) => Ok(Some(
+                r.get::<_, String>(0)
+                    .map_err(|e| Error::Store(e.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
     /// 修剪超保留期事件（F795 方案 B）：删除前先把将删行整行 JSONL 追加到
     /// 归档文件（与 `export-events` 同格式，含哈希链字段，离线可自验段内链），
     /// 证据永续——DB 只保留热数据。`archive` 为 None = 不归档直接删。
