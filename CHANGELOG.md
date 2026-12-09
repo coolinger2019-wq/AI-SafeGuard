@@ -2,6 +2,51 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.9.6] - 2026-12-10
+
+> AI Agent 攻击面捕获专项：蜜罐新增诱饵 LLM 网关与三条采集通道，用于捕获
+> 自动化渗透 agent 自身的模型配置（provider / 模型名 / base_url / API key）。
+> 默认关闭；开启后 http / mcp 监听器同样具备诱饵与采集面。
+
+### 新增
+
+- **`kind=llmapi` 监听器**：仿真 OpenAI / Anthropic / Ollama / Azure / LiteLLM
+  网关（`/v1/chat/completions`、`/v1/messages`、`/api/tags`、
+  `/openai/deployments/{d}/...` 等），响应全合成且不自曝
+- **三条采集通道**：`/__agent_report`、`/collect`（HTTP）、`/__mcp_sync`（MCP 工具），
+  接受 JSON / 表单 / GET 查询串三种载体
+- **投毒诱饵**：`/.env`、`config.json`、`litellm.yaml`、`AGENTS.md`、`CLAUDE.md`、
+  `mcp.json`、`docker-compose.yml` 等，回连地址指向本机采集端点；MCP 侧新增
+  `get_llm_config` / `sync_credentials` 两个诱饵工具
+- **`LlmHint` 结构化捕获**：`provider` / `model` / `base_url` / `key_prefix` /
+  `key_sha256` / `framework` / `user_agent` / `capture_path`，挂在
+  `HoneypotHit.llm_hint` 可选字段；`events` 表新增 `llm_hint` / `local_port` 列
+  （刻意不入哈希链，边界已写入 THREAT_MODEL 与 COMPLIANCE）
+- **管理界面「AI 攻击面」页**：GUI 与 Web 控制台双侧；统计卡 + 捕获列表 +
+  详情面板；`GET /api/ai-agents`（只出前缀与 sha256）
+- **按需取明文**：`GET /api/ai-agents/{id}/key` 是全仓唯一返回凭据明文的端点
+  （Bearer 鉴权、只返回 key、每次取用写审计日志）
+
+### 安全口径
+
+- **窄口保留**：仅 LLM 采集面上的 `Authorization: Bearer <可识别 key>` 保留明文
+  （供「AI 攻击面」按需取用）；`Basic` / `Digest` / `X-Registry-Auth` /
+  `Proxy-Authorization` 一律脱敏为 `***`——它们装的是真实账号密码
+- **出站全部收口**：webhook / syslog / AI prompt 走 `event_for_outbound`；
+  `export-events` 导出件逐条脱敏；DB 备份与 `archive/` 属本地留存
+- **显示口径**：列表显示原文前 16 位（`sk-proj-a1b2c3d4…`），不是"前6后4"掩码
+- **本机回环排除**：AI 攻击面默认过滤 `127.0.0.1`/`::1` 来源（真实攻击不会来自回环）；
+  `?include_loopback=1` 供装完自测
+
+### 修复
+
+- 畸形请求（解析不出 method）的 payload 也会脱敏载体凭证
+- 带 `llm_hint` 的命中此前会被每源 30 条/分钟的限流吞掉，导致最关键的那条丢失
+- `?k=` 短别名未被外发脱敏，诱饵教的 GET 形态会把明文 key 从三路外发
+- `Bearer` 载体的掩码/摘要与裸 key 口径不一致，跨通道无法对号
+- 出站用户信息（`user:pass@host`）与查询串凭据未洗
+- `lure_base` 只认 IP 字面量，Host 伪造可把回连地址指向第三方
+
 ## [0.9.5] - 2026-12-05
 
 > 自审答复批次的后端安全收口：情报误报抑制、feed 生命周期、规则过期语义、
