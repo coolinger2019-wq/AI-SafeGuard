@@ -227,7 +227,7 @@ aisafeguard fed audit <out.json>                   # 审计导出
 
 ## 安全披露
 
-[SECURITY.md](SECURITY.md):披露渠道、响应时限、支持版本、发布完整性说明(SHA-256 清单见发布页)。MIT License,© 2026 coolinger · vibe coding。
+[SECURITY.md](SECURITY.md):披露渠道、响应时限、支持版本、发布完整性说明(SHA-256 清单见发布页)。MIT + NO CLAUDE License (MITNC-1.0),© 2026 coolinger · vibe coding;详见 [LICENSE](LICENSE)。
 
 发布完整性:发布物逐文件附 SHA-256 清单 + ECDSA P-256 签名(逐文件 .sha256.sig,签名公钥指纹见发布页),Windows 自更新下载后自动验签——签名缺失跳过并提示(存量 release),签名不符硬失败中止升级。签发流程与手动验签见 [docs/RELEASE.md](docs/RELEASE.md)。
 
@@ -252,3 +252,9 @@ aisafeguard stix-import <签名包.json>
 GUI 侧栏「⇄ 组织」页：成员表（在线/隔离/指纹）、协议异常计数、组织事件流。
 手册：[docs/FEDERATION.md](docs/FEDERATION.md)（加入流程、协议 v1、升级顺序：先协调者后成员、
 威胁模型与降级预案）。
+
+## 许可证（License）
+
+本项目及本仓库内所有自主研发的软件、文档、示例与工具采用 **MIT + NO CLAUDE License（MITNC-1.0）**：对 Anthropic, PBC 及其关联方，以及为 Anthropic 及其关联方运营或按其指示运行的 Claude 等系统以外的任何人与实体按 MIT 条款授权；对上述排除方不授予任何权利（详见许可证 Section 2）。
+
+完整条款见根目录 [LICENSE](LICENSE)；SPDX 标识：`LicenseRef-MITNC-1.0`。第三方依赖或第三方素材如有单独许可证，从其规定。

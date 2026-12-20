@@ -947,12 +947,12 @@ impl AisafeApp {
             });
 
         ui.add_space(space::M);
-        section(ui, t("开源许可", "Open Source Licenses"));
+        section(ui, t("许可证", "License"));
         ui.label(
             RichText::new(concat!(
                 "AI-SafeGuard ",
                 env!("CARGO_PKG_VERSION"),
-                " · MIT License · © 2026 coolinger · vibe coding"
+                " · MIT + NO CLAUDE License (MITNC-1.0) · © 2026 coolinger · vibe coding"
             ))
             .size(type_scale::CAPTION)
             .color(text_dim()),

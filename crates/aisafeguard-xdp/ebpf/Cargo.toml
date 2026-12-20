@@ -2,6 +2,7 @@
 name = "aisafeguard-xdp-ebpf"
 version = "0.1.0"
 edition = "2021"
+license = "LicenseRef-MITNC-1.0"
 
 # 空 workspace 表：脱离主 workspace（eBPF 目标需要 nightly + build-std，主树是 stable）
 [workspace]

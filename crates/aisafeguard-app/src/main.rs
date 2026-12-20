@@ -393,7 +393,7 @@ fn main() -> anyhow::Result<()> {
             "--print-token" => print_token = true,
             "--version" => {
                 println!("aisafeguard {VERSION}");
-                println!("© 2026 coolinger · vibe coding · MIT License");
+                println!("© 2026 coolinger · vibe coding · MIT + NO CLAUDE License (MITNC-1.0)");
                 return Ok(());
             }
             "--config" => {

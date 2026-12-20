@@ -2,6 +2,12 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] - 2026-12-20
+
+### 变更
+
+- **许可证**：改为 **MIT + NO CLAUDE License（MITNC-1.0）**（SPDX `LicenseRef-MITNC-1.0`）：对 Anthropic, PBC 及其关联方、Claude 相关系统排除授权（Section 2），其余按 MIT 条款。根 `LICENSE`、README、`--version`、GUI 关于页/许可证标题、`Cargo.toml`、`deny.toml`（自定义 LicenseRef allow 列表）、`docs/COMPLIANCE.md` 同步；未改代码语义，未 bump 版本。
+
 ## [0.9.6] - 2026-12-10
 
 > AI Agent 攻击面捕获专项：蜜罐新增诱饵 LLM 网关与三条采集通道，用于捕获

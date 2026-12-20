@@ -26,6 +26,8 @@ ignore = [
 version = 2
 allow = [
     "MIT",
+    # 本项目自身:MIT + NO CLAUDE License(MITNC-1.0,自定义 SPDX LicenseRef;非 OSI)
+    "LicenseRef-MITNC-1.0",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
@@ -41,7 +43,7 @@ allow = [
     "CC0-1.0",
     # WinDivert（windivert / windivert-sys，仅 Windows 采样捕获用）：
     # 上游为 LGPL-3.0-or-later / GPL-2.0 双许可，crate 声明 LGPL-3.0-or-later。
-    # 选 LGPL 分支使用；用户态库静态编入（本项目 MIT 开源、源码与构建脚本完整，
+    # 选 LGPL 分支使用；用户态库静态编入（本项目以 MIT + NO CLAUDE / MITNC-1.0 公开源码、源码与构建脚本完整，
     # 满足 LGPL-3 §4 的可重链接要求），内核驱动 WinDivert64.sys 为运行期独立文件，
     # 不构成衍生作品。合规说明见 docs/COMPLIANCE.md。
     "LGPL-3.0-or-later",
