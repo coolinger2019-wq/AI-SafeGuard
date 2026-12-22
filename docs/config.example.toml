@@ -378,11 +378,12 @@ auto_apply_min_severity = "high"
 # 运营者豁免清单：清单内 IP 的建议永不自动应用（人工批准不受限）。填管理/运维
 # 出口 IP——操作者误碰蜜罐产生的建议不该把操作者自己封出去。精确 IP 匹配。
 auto_apply_exempt_ips = []
-# Daily cap: auto-apply pauses when AI-origin firewall rules in a rolling 24h
-# reach this limit (0 = unlimited) — stops a runaway model from flooding the
-# firewall.
-# 日限额：滚动 24h 内 AI 来源防火墙规则数达到上限即暂停自动应用（0 = 不限），
-# 防模型异常输出打爆防火墙。
+# Daily cap: auto-apply pauses when proposal_applied events in a rolling 24h
+# reach this limit (0 = unlimited) — hard count on actual applications, so a
+# short-TTL rule expiring does NOT refund quota (stops a runaway model from
+# flooding the firewall).
+# 日限额：滚动 24h 内 proposal_applied 应用事件数达到上限即暂停自动应用（0 = 不限），
+# 按实际应用硬计数——短 TTL 规则到期不退还额度，防模型异常输出打爆防火墙。
 auto_apply_max_per_day = 20
 # ── Evidence gating (the core of auto_apply; ANY conviction channel met = apply) ──
 #
@@ -489,10 +490,12 @@ window_secs = 60
 # 1h→24h→7d→31d→6个月→1年 加码；本值为下限（首犯取 max(1h, 本值)）。
 # 误报反馈会清零累进计数。
 ttl_secs = 1800
-# Operator exempt list for fast-path auto-ban: gateway/DNS/management hosts the
-# ban would hurt. Parsed as IP; bad entries ignored. Hot-reload.
-# 快路径自动封禁豁免名单：网关/DNS/管理机等封禁会伤及自身的目标。按 IP 解析，
-# 非法条目忽略。热更。
+# Operator exempt list for auto-ban (fast-path detections, rule engine and
+# intel ingest): gateway/DNS/management hosts the ban would hurt. Parsed as IP;
+# bad entries ignored. AI auto-apply uses [ai].auto_apply_exempt_ips separately.
+# 自动封禁豁免名单（快路径检测、规则引擎、情报自动封禁共用）：网关/DNS/管理机等
+# 封禁会伤及自身的目标。按 IP 解析，非法条目忽略。AI 自动应用另走
+# [ai].auto_apply_exempt_ips。
 exempt_ips = []
 
 [detect.capture]

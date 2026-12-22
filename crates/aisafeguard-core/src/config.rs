@@ -417,9 +417,9 @@ pub struct AiConfig {
     /// 人工批准不受限。用途：管理/运维出口 IP——操作者误碰蜜罐产生的建议
     /// 不该把操作者自己封出去。精确 IP 匹配，解析失败的条目忽略。
     pub auto_apply_exempt_ips: Vec<String>,
-    /// auto_apply 日限额：滚动 24h 内 origin=ai 的防火墙规则数达到上限即暂停
-    /// 自动应用（0 = 不限）。约束 AI 规则总 churn（人工批准的 AI 建议同占额），
-    /// 防模型异常输出打爆防火墙。
+    /// auto_apply 日限额：滚动 24h 内 proposal_applied 应用事件数达到上限即暂停
+    /// 自动应用（0 = 不限）。按实际应用硬计数而非存活规则数——短 TTL 规则到期
+    /// 不退还额度；人工/组织应用同占额，防模型异常输出打爆防火墙。
     pub auto_apply_max_per_day: u32,
     /// auto_apply 证据阈值（F792b，按攻击强度调）：滚动 24h 内快路径 detection
     /// 次数达到该值才算「快路径已定罪」。默认 1；攻击洪水期调高降噪。
@@ -505,7 +505,8 @@ pub struct DetectConfig {
     pub capture: CaptureConfig,
     /// 快路径自动封禁豁免来源（DNS/网关/管理机等；IPv4/IPv6 字符串，解析失败的条目忽略）。
     /// 抓包溯源基于包头源地址、可被离线伪造（审计 run-1），此处名单用于保护
-    /// 封禁会伤及自身的目标；AI 自动封禁路径沿用 [ai].auto_apply_exempt_ips。
+    /// 封禁会伤及自身的目标；快路径检测、规则引擎与情报自动封禁共用本表。
+    /// AI 自动应用路径沿用 [ai].auto_apply_exempt_ips。
     pub exempt_ips: Vec<String>,
     /// L7 解析与指纹（0.5.0 Batch E/H5）：full 捕获流前缀的 HttpHint / JA3。
     pub l7: L7Config,

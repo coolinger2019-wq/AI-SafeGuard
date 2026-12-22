@@ -505,14 +505,11 @@ pub struct MetricsSnapshot {
     /// pending 中 high/critical 条数（全量口径：含超期保留项与未超期项）
     pub proposals_pending_high_critical: i64,
     pub suggestions_pending: i64,
-    /// 滚动 24h 内创建且尚未删除的 origin=ai 规则数（与 auto_apply 日限额
-    /// 同一口径 `ai_rules_since(now-86400)`）。cap 约束的是该存量——TTL 到期
-    /// 删行或滑出 24h 窗口都会释放额度，不是每日应用次数；短 TTL 轮换允许日
-    /// 应用量 > cap。
+    /// 滚动 24h 内创建且尚未删除的 origin=ai 规则存量（仅作量级参考；
+    /// TTL 到期删行或滑出 24h 窗口会减少，不代表日应用次数）。
     pub ai_rules_live_24h: i64,
-    /// 滚动 24h 内 `proposal_applied` 事件数（实际应用次数）。该事件也含组织
-    /// 建议应用与 credential_spray 战役确认，不能唯一归因于日限/TTL 轮换；
-    /// 与 ai_rules_live_24h 对照仅作量级参考。
+    /// 滚动 24h 内 `proposal_applied` 事件数（实际应用次数）；与
+    /// `auto_apply_max_per_day` 的日限额共用同一计数（含人工/组织应用）。
     pub ai_applied_24h: i64,
     /// 事件总线累计丢失事件数（证据空窗；重启清零）
     pub bus_lag_total: u64,
@@ -1000,11 +997,12 @@ impl EngineHandle {
                 .iter()
                 .filter(|s| s.status == "pending")
                 .count() as i64,
-            // cap 占用口径：滚动 24h 内创建且尚未删除的 origin=ai 规则数
-            // （TTL 到期删行或滑出 24h 窗口都会释放额度），不是每日应用次数
+            // 存量参考：滚动 24h 内创建且尚未删除的 origin=ai 规则数
+            // （TTL 到期删行或滑出 24h 窗口都会减少）；auto_apply 日限额现按
+            // proposal_applied 事件硬计数（见 ai_applied_24h）。
             ai_rules_live_24h: self.store.ai_rules_since(now_ts() - 86_400).unwrap_or(0),
             // 实际应用次数（含组织建议应用/credential_spray 战役确认，非唯一
-            // 归因）；41/天 的应用量不代表日限失效
+            // 归因）；与 auto_apply_max_per_day 的 24h 硬限额共用同一计数。
             ai_applied_24h: self
                 .store
                 .count_events_kind_since("proposal_applied", now_ts() - 86_400)
@@ -1957,6 +1955,14 @@ pub(crate) fn escalation_ttl(count: i64) -> i64 {
     }
 }
 
+/// 操作员豁免判定：精确 IP 匹配，解析失败的条目忽略。
+/// 快路径检测、规则引擎与情报自动封禁共用这同一份 `[detect].exempt_ips`。
+fn is_exempt_ip(exempt_ips: &[String], ip: IpAddr) -> bool {
+    exempt_ips
+        .iter()
+        .any(|s| s.trim().parse::<IpAddr>().map(|v| v == ip).unwrap_or(false))
+}
+
 /// F6 解耦：是否自动封禁由调用方决定——内置检测器看 [detect].auto_block，
 /// 规则命中看 [detect.rules].auto_block（默认 false 只告警）。
 /// 统一闸门（审计 run-1 A：与 AI 路径同源）：内网保护 → 测绘网段白名单
@@ -2007,11 +2013,7 @@ fn handle_detection(
         return;
     }
     // 操作员豁免名单（审计 run-1 A）：网关/DNS/管理机等封禁会伤及自身的目标
-    if dcfg
-        .exempt_ips
-        .iter()
-        .any(|s| s.trim().parse::<IpAddr>().map(|v| v == ip).unwrap_or(false))
-    {
+    if is_exempt_ip(&dcfg.exempt_ips, ip) {
         sink.bus.publish(SecurityEvent::engine(
             "info",
             format!("豁免名单：跳过对 {src} 的自动封禁（{kind}）"),
@@ -3696,7 +3698,7 @@ fn auto_apply_policy_ok(
 /// auto_apply 证据门控（F791 补全，2026-10-03 用户拍板）：AI 只提名，本机证据
 /// 决定是否自动应用。三道检查全部通过才放行，任一不过留灰度人工审批：
 /// ①运营者豁免——清单内 IP 永不自动应用；目标无法解析为 IP 按不可信处理。
-/// ②日限额——滚动 24h 内 origin=ai 规则数达上限即暂停（0 = 不限）。
+/// ②日限额——滚动 24h 内 proposal_applied 应用事件数达上限即暂停（0 = 不限）。
 /// ③证据广度（三条定罪通道，阈值均可按攻击强度调）：
 ///   a) 快路径已定罪——24h 内 detection ≥ auto_apply_min_detections（确定性产出）；
 ///   b) 带载荷蜜罐命中——24h 内 payload 非空的 honeypot_hit ≥
@@ -3718,9 +3720,16 @@ fn auto_apply_guard_ok(store: &Store, ai: &AiConfig, remote_ip: &str, now: i64) 
     if exempt {
         return false;
     }
-    // ② 日限额
+    // ② 日限额：滚动 24h 内实际应用事件（proposal_applied）数达上限即暂停。
+    // 旧口径只数当前存活的 origin=ai 规则——短 TTL 规则到期删行会把额度“退回去”，
+    // 日放行量可远超 cap（审计实证 7 天 381 次 > 30×7）。改为按应用事件硬计数。
     let cap = ai.auto_apply_max_per_day as i64;
-    if cap > 0 && store.ai_rules_since(now - 86_400).unwrap_or(cap) >= cap {
+    if cap > 0
+        && store
+            .count_events_kind_since("proposal_applied", now - 86_400)
+            .unwrap_or(cap)
+            >= cap
+    {
         return false;
     }
     // ③ 证据广度（三条定罪通道，满足任一即放行；阈值 0 值防呆视为 1）
@@ -4056,6 +4065,7 @@ pub async fn run_intel_refresh(
     let now = now_ts();
     // 误报门槛与自动应用共用同一抑制期配置（[ai].fp_suppress_secs）
     let fp_suppress_secs = eng.config().ai.fp_suppress_secs as i64;
+    let exempt_ips = eng.config().detect.exempt_ips;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
@@ -4137,6 +4147,7 @@ pub async fn run_intel_refresh(
                     &ips,
                     now,
                     fp_suppress_secs,
+                    &exempt_ips,
                 );
                 // feed 下线清理只在成功拉取后执行（失败走 Err/空响应分支，绝不清库）
                 let pruned = match eng.store.prune_intel_source(&source.name, &ips) {
@@ -4198,6 +4209,7 @@ pub async fn run_intel_refresh(
         &hits,
         now,
         fp_suppress_secs,
+        &exempt_ips,
     );
     total_added += added_local;
     // 本地蜜罐源同样按本轮清单清理下线条目（仅查询成功时）
@@ -4273,6 +4285,7 @@ fn crowdsec_key() -> Option<String> {
 /// 误报门槛：人工标记过误报的 IP 只入库、不建规则（upsert 照常执行，库存保留）。
 /// 返回 (入库数, 封禁数, 误报抑制跳过数)。
 /// 拆成自由函数便于单测（MockFirewall + 临时库，无需网络）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_intel_source(
     store: &Store,
     firewall: &dyn Firewall,
@@ -4281,6 +4294,7 @@ pub(crate) fn apply_intel_source(
     ips: &[String],
     now: i64,
     fp_suppress_secs: i64,
+    exempt_ips: &[String],
 ) -> (usize, usize, usize) {
     let upserts: Vec<(String, String, String, String, i64, i64, bool)> = ips
         .iter()
@@ -4306,6 +4320,10 @@ pub(crate) fn apply_intel_source(
                 continue;
             };
             if aisafeguard_core::is_protected_ip(ip) {
+                continue;
+            }
+            // 与快路径/规则引擎共用同一操作员豁免表，防情报误封管理出口
+            if is_exempt_ip(exempt_ips, ip) {
                 continue;
             }
             // 误报门槛：人工标记过误报的来源不因情报重新封禁（情报库存量保留）
@@ -4951,20 +4969,15 @@ mod tests {
         };
         assert!(!auto_apply_guard_ok(&store, &ai_exempt, "1.2.3.4", now));
 
-        // 日限额：24h 内 origin=ai 规则数达上限暂停（人工批准同占额）；0 = 不限
+        // 日限额：24h 内已应用（proposal_applied）达上限暂停；0 = 不限。
+        // 即使规则已到期/删除，应用事件仍在窗口内并占用额度。
         for i in 0..ai.auto_apply_max_per_day {
             store
-                .insert_rule(
-                    &format!("blk-guard-{i}"),
-                    "in",
-                    "any",
-                    "9.9.9.9",
-                    None,
-                    "ai",
-                    "",
-                    "",
-                    Some(now + 3600),
-                )
+                .insert_event(&SecurityEvent::ProposalApplied {
+                    ts: now - 60,
+                    proposal_id: i as i64,
+                    rule_name: format!("blk-guard-{i}"),
+                })
                 .unwrap();
         }
         store.insert_event(&detection("2.2.2.2")).unwrap();
@@ -5148,6 +5161,7 @@ mod tests {
             &["203.0.113.7".into(), "192.168.1.50".into()],
             now,
             0,
+            &[],
         );
         assert_eq!(added1, 2, "内网条目照常入库（情报标注面）");
         assert_eq!(blocked1, 1, "内网地址永不自动封");
@@ -5160,6 +5174,7 @@ mod tests {
             &["203.0.113.8".into()],
             now,
             0,
+            &[],
         );
         assert_eq!(added2, 1, "非特权源条目照常入库");
         assert_eq!(blocked2, 0, "非特权源永不自动封禁");
@@ -5172,9 +5187,23 @@ mod tests {
             &["203.0.113.7".into()],
             now,
             0,
+            &[],
         );
         assert_eq!(blocked3, 0, "已封跳过");
         assert_eq!(fp_skipped3, 0, "已封不等于误报跳过");
+        assert_eq!(f.fw.added.lock().expect("mock 锁中毒").len(), 1);
+        // 操作员豁免（[detect].exempt_ips）同样约束情报自动封禁
+        let (_, blocked4, _) = apply_intel_source(
+            &f.store,
+            &f.fw,
+            &f.bus,
+            &priv_src,
+            &["203.0.113.9".into()],
+            now,
+            0,
+            &["203.0.113.9".into()],
+        );
+        assert_eq!(blocked4, 0, "操作员豁免 IP 不得被情报自动封禁");
         assert_eq!(f.fw.added.lock().expect("mock 锁中毒").len(), 1);
     }
 
@@ -5205,6 +5234,7 @@ mod tests {
             &["203.0.113.7".into(), "203.0.113.8".into()],
             now,
             14 * 86_400,
+            &[],
         );
         assert_eq!(added, 2, "误报条目的情报入库不受影响");
         assert_eq!(blocked, 1, "只有未标记的 IP 建规则");
@@ -5222,6 +5252,7 @@ mod tests {
             &["203.0.113.7".into()],
             later,
             14 * 86_400,
+            &[],
         );
         assert_eq!(blocked_later, 1, "抑制期过后照常封禁");
         assert_eq!(fp_skipped_later, 0);
@@ -5255,6 +5286,7 @@ mod tests {
             &["203.0.113.7".into()],
             now,
             14 * 86_400,
+            &[],
         );
         assert_eq!(blocked, 1, "端口级误报不抑制 IP 级情报封禁");
         assert_eq!(fp_skipped, 0);

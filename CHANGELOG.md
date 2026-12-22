@@ -7,6 +7,8 @@
 ### 变更
 
 - **系统自审间隔可配置**：新增 `[ai].review_interval_secs`（默认 3600 秒，clamp 300-86400，热更），替代原先写死的 86400 秒（每天一次）。AI 设置页与 AI 状态页同步展示；`docs/config.example.toml`、`CONFIG-COVERAGE.md` 补行。
+- **自动放行日限额改为硬计数**：`ai.auto_apply_max_per_day` 原按存活 origin=ai 规则数计算，短 TTL 规则到期删行会退还额度（实测 7 天 381 次 > 30×7）；改为滚动 24h `proposal_applied` 事件计数，人工/组织应用同占额。单测同步。
+- **自动封禁豁免统一**：新增 `is_exempt_ip`，快路径检测、规则引擎与情报自动封禁共用 `[detect].exempt_ips`（`apply_intel_source` 增加 exempt_ips 参数并补单测）；AI 自动应用仍沿用 `[ai].auto_apply_exempt_ips`。
 - **许可证**：改为 **MIT + NO CLAUDE License（MITNC-1.0）**（SPDX `LicenseRef-MITNC-1.0`）：对 Anthropic, PBC 及其关联方、Claude 相关系统排除授权（Section 2），其余按 MIT 条款。根 `LICENSE`、README、`--version`、GUI 关于页/许可证标题、`Cargo.toml`、`deny.toml`（自定义 LicenseRef allow 列表）、`docs/COMPLIANCE.md` 同步；未改代码语义，未 bump 版本。
 
 ## [0.9.6] - 2026-12-10
