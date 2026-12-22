@@ -2,7 +2,10 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased] - 2026-12-20
+## [0.9.7] - 2026-12-23
+
+> 自审评审反馈与安全收口批次：系统自审间隔可配置、自动放行日限额改为实际
+> 应用硬计数、封禁豁免统一；许可证切换为 MIT + NO CLAUDE（MITNC-1.0）。
 
 ### 变更
 

@@ -1,10 +1,10 @@
 # AI-SafeGuard
 
-**主机侧诱捕 + 检测 + 处置工具**——蜜罐诱捕 → 事件流水线 → 快路径频次检测 / 规则与指纹感知 / AI 慢路径分析 → 防火墙处置,单二进制,Windows + Linux。
+**主机侧诱捕 + 检测 + 处置工具**——蜜罐诱捕（含 AI Agent 攻击面诱饵网关与采集通道） → 事件流水线 → 快路径频次检测 / 规则与指纹感知 / AI 慢路径分析 → 防火墙处置,单二进制,Windows + Linux。
 
 > **这不是 LLM 内容审核/Guardrail 产品**。AI 在这里只做一件事:把蜜罐与真实流量观测到的攻击证据读给 LLM,产出**严格校验的封禁建议**(默认人工确认)。检测与处置不依赖 AI——关掉 AI,快路径全功能照常。
 >
-> 当前版本 **0.9.0**。架构与设计:[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · 路线图:[docs/ROADMAP.md](docs/ROADMAP.md) + [ROADMAP-0.5.md](docs/ROADMAP-0.5.md) + [ROADMAP-0.5.3.md](docs/ROADMAP-0.5.3.md) + [ROADMAP-0.6.md](docs/ROADMAP-0.6.md) + [ROADMAP-0.7.md](docs/ROADMAP-0.7.md) · 威胁模型:[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) · ISO 27001 对照:[docs/COMPLIANCE.md](docs/COMPLIANCE.md) · NGFW/协同演进:[docs/NGFW_EVOLUTION.md](docs/NGFW_EVOLUTION.md)
+> 当前版本 **0.9.7**。架构与设计:[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · 路线图:[docs/ROADMAP.md](docs/ROADMAP.md) + [ROADMAP-0.5.md](docs/ROADMAP-0.5.md) + [ROADMAP-0.5.3.md](docs/ROADMAP-0.5.3.md) + [ROADMAP-0.6.md](docs/ROADMAP-0.6.md) + [ROADMAP-0.7.md](docs/ROADMAP-0.7.md) · 威胁模型:[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) · ISO 27001 对照:[docs/COMPLIANCE.md](docs/COMPLIANCE.md) · NGFW/协同演进:[docs/NGFW_EVOLUTION.md](docs/NGFW_EVOLUTION.md)
 
 ```
  蜜罐(诱捕) ────────┐
@@ -19,6 +19,25 @@
 
 **适合**:有公网或内网暴露面的 Linux/Windows 服务器与工作站;想要"蜜罐诱捕 + 自动处置 + 可审计"而不想装全家桶的运维;研究蜜罐与 AI 处置联动的个人。
 **不适合**:期望企业多租户管控、完整 NGFW/IPS、EDR 级内存/进程防护的团队(见[威胁模型](docs/THREAT_MODEL.md)的非目标清单)。
+
+## 0.9.7 / 0.9.6 亮点(全量见 [CHANGELOG](CHANGELOG.md))
+
+- **AI Agent 攻击面捕获(0.9.6)**:新增 `kind=llmapi` 诱饵 LLM 网关(仿真 OpenAI /
+  Anthropic / Ollama / Azure / LiteLLM)与投毒诱饵(`.env`、`config.json`、
+  `litellm.yaml`、`AGENTS.md`、`CLAUDE.md`、`mcp.json` 等),通过
+  `/__agent_report`、`/collect`、`/__mcp_sync` 三条采集通道捕获自动化渗透
+  Agent 的 `LlmHint`(provider / model / base_url / key_prefix / key_sha256 /
+  framework / capture_path);GUI 与 Web 控制台新增「AI 攻击面」页、
+  `GET /api/ai-agents`、按需取明文 `GET /api/ai-agents/{id}/key`(Bearer 鉴权 +
+  审计 + 出站全收口);默认过滤回环来源,`?include_loopback=1` 供装完自测
+- **自审 / 评审闭环加固(0.9.7)**:`[ai].review_interval_secs` 可配置(默认 3600 秒,
+  30-86400 热更,替代固定每日一次);`ai.auto_apply_max_per_day` 改为滚动 24h
+  `proposal_applied` 硬计数(短 TTL 规则到期不再退还额度,人工/组织应用同占额);
+  快路径检测、规则引擎与情报自动封禁共用 `[detect].exempt_ips`;设置页与 AI 状态
+  同步展示自审间隔
+- **运维与安全收口(0.9.5)**:情报自动封禁尊重误报抑制、feed 成功拉取后清理下线
+  条目、规则过期按 `expires_ts` 过滤、配置目录/文件权限收紧为 0700/0600;发布物
+  附 SHA-256 清单与 ECDSA P-256 签名
 
 ## 0.8 亮点(0.7-0.8 周期,全量见 [CHANGELOG](CHANGELOG.md) 与 [ROADMAP-0.7](docs/ROADMAP-0.7.md))
 
@@ -90,13 +109,13 @@ sudo bash scripts/demo-attack.sh   # 或一键演示(含自动封禁与哈希链
 - AI 是概率性的:默认人工确认;自动应用 = 可选开关 + 严重度阈值 + 灰度 TTL(到期自动解封)
 - 内网/回环地址永不自动封(硬编码,手动封不禁);误报抑制期内自动封禁跳过
 - nftables 集合/规则易失,依赖启动 resync 重灌;Windows COM 规则跨重启持久
-- 事件外发是副本不是审计源(完整性以本地哈希链为准);webhook 无重试与签名,失败丢弃本条 + 日志 60s 限频(不积压不重发)
+- 事件外发是副本不是审计源(完整性以本地哈希链为准);webhook 支持可选 HMAC 签名与失败重试队列,最终失败丢弃并限频告警;syslog 为 best-effort
 - ISO 27001 对照是自查表不是认证;发布物暂未代码签名(发布页公布 SHA-256,见 [SECURITY.md](SECURITY.md))
 - 采样捕获 Windows 需管理员/服务模式 + WinDivert64.sys,Linux 需 CAP_NET_RAW;缺权限只降级不报错
 
 ## 当前能力
 
-- **蜜罐**:六种协议——SSH/HTTP/Telnet/通用 低交互(HTTP 假登录页 + 敏感路径诱饵,POST 密码字段脱敏)+ **SSH 假 Shell 中交互**(`[honeypot.shell]` 默认关:任意凭证放行 → 白名单命令仿真(whoami/uname/ls/cat/ps/netstat/wget 等)→ 静态假文件系统 → 逐命令 interaction 留痕)+ **Telnet 假 Shell**(独立开关)+ **MySQL/Redis 蜜罐**(显式配置监听即开启:握手采集、SELECT 空结果集/SHOW 假数据、RESP 假响应、AUTH 口令脱敏);交互会话独立并发上限(8)防资源耗尽;GUI 事件详情可展开交互序列;**凭证采集与喷洒检测**(`[honeypot.credentials]` 默认开:五协议用户名/口令对 argon2id 加盐哈希入独立凭证库(0600),口令明文永不落盘;与本机账号同名比对 → credential_spray 高严重度事件,跨协议同口令 → credential_reuse 聚合告警);**蜜饵 canary**(`[honeypot.canary]` 默认关:HTTP 诱饵资源带水印 token,`aisafeguard canary-decode <token>` 离线溯源;Linux 文件蜜饵读取即告警);**GUI 监听表编辑器 + 假 Shell 开关**(设置页直接操作,监听器卡片显示交互模式);**蜜罐模板**(`[honeypot.templates]` 默认关:模板目录放 html+toml 即新增假业务监听器,单模板损坏只拒绝该模板,内容热重载);**反识别参数**(`[honeypot.fingerprint]`:SSH 版本串/Telnet 问候语/MySQL 版本/HTTP Server 头全协议可配,默认值=内置值零行为变化);**AI 慢路径蜜罐上下文**(假 Shell 逐命令/掩码凭证+喷洒命中/蜜饵命中/JA3-JA4 指纹进 AI 请求;建议 schema 新增 credential_spray 观察类动作,仅人工确认,不自动处置)
+- **蜜罐**:12 类监听器——SSH/HTTP/Telnet/Generic/MySQL/Redis/MCP/Docker/Elasticsearch/SMB/RDP/LLM API(`llmapi`,AI Agent 诱饵网关);低交互(HTTP 假登录页 + 敏感路径诱饵,POST 密码字段脱敏)+ **SSH 假 Shell 中交互**(`[honeypot.shell]` 默认关:任意凭证放行 → 白名单命令仿真(whoami/uname/ls/cat/ps/netstat/wget 等)→ 静态假文件系统 → 逐命令 interaction 留痕)+ **Telnet 假 Shell**(独立开关)+ **MySQL/Redis 蜜罐**(显式配置监听即开启:握手采集、SELECT 空结果集/SHOW 假数据、RESP 假响应、AUTH 口令脱敏);交互会话独立并发上限(8)防资源耗尽;GUI 事件详情可展开交互序列;**凭证采集与喷洒检测**(`[honeypot.credentials]` 默认开:五协议用户名/口令对 argon2id 加盐哈希入独立凭证库(0600),口令明文永不落盘;与本机账号同名比对 → credential_spray 高严重度事件,跨协议同口令 → credential_reuse 聚合告警);**蜜饵 canary**(`[honeypot.canary]` 默认关:HTTP 诱饵资源带水印 token,`aisafeguard canary-decode <token>` 离线溯源;Linux 文件蜜饵读取即告警);**GUI 监听表编辑器 + 假 Shell 开关**(设置页直接操作,监听器卡片显示交互模式);**蜜罐模板**(`[honeypot.templates]` 默认关:模板目录放 html+toml 即新增假业务监听器,单模板损坏只拒绝该模板,内容热重载);**反识别参数**(`[honeypot.fingerprint]`:SSH 版本串/Telnet 问候语/MySQL 版本/HTTP Server 头全协议可配,默认值=内置值零行为变化);**AI 慢路径蜜罐上下文**(假 Shell 逐命令/掩码凭证+喷洒命中/蜜饵命中/JA3-JA4 指纹进 AI 请求;建议 schema 新增 credential_spray 观察类动作,仅人工确认,不自动处置)
 - **快路径检测**:频次引擎(扫描/暴破)+ 采样捕获检测器(端口扫描/SYN flood),触发即自动封禁——TTL 到期自动解封,内网/回环永不自动封
 - **流量采样捕获**(默认关闭):WinDivert(Windows)/ AF_PACKET(Linux)被动采样只取副本,control 只看 SYN 元数据、full 带流重组取证(载荷仅可疑时截断留存);可选驱动哈希校验;[Windows 实机验证](docs/WINDOWS-CAPTURE-TESTING.md) / [Linux](docs/LINUX-TESTING.md)
 - **L7 解析与指纹**(`[detect.l7]`,默认关闭):HttpHint(method/path/UA,蜜罐与采样共用同一解析)+ JA3/JA4 客户端指纹(JA4 对齐 FoxIO 官方算法),full 模式重组流前缀解析,字段随 Detection 事件入库;HTTPS 站点经由 JA3/JA4 的 SNI 扩展体现,无独立 SNI 域名字段
@@ -104,6 +123,8 @@ sudo bash scripts/demo-attack.sh   # 或一键演示(含自动封禁与哈希链
 - **XDP 快速执行层**(`[xdp]`,Linux,默认关闭):IP 级入站封禁镜像进 eBPF map,内核直丢微秒级生效;eBPF 内核流表(FLOWS LRU map + DROP_TOTAL 丢弃计数);nftables 永远兜底,附加失败自动降级;eBPF 程序内嵌主程序;内网地址永进不了快速丢弃表
 - **防火墙**:Windows COM/WFP 规则;Linux nftables 集合(IP 级 + 端口级拼接集合);只管理自己创建的 `aisafeguard-blk-*` 规则;规则可解释——GUI 与 `GET /api/rules` 暴露来源(手动/检测引擎/AI/情报)、一句话原因、TTL 固定文案(试封中/已转正/自动封禁/手动),规则行可跳转相关事件
 - **AI 助手**(慢路径):OpenAI 兼容端点(默认 GLM,内网可指向本地推理),严格 schema 校验的封禁建议;灰度 TTL → 人工转正;误报一键闭环——事件行/规则行/建议行三处入口,一键完成抑制 + 解除自动封禁 + 收弃建议,抑制列表可查可取消(时长可配,默认 14 天)
+- **AI 自审 / 评审页**:按 `[ai].review_interval_secs`(默认 1 小时,热更)把 7 天指标喂给 AI,产出改进建议写入评审页;支持采纳/驳回/人工修正并留反馈备注,系统自审只提名永不自动执行改动
+- **AI Agent 攻击面**:`llmapi` 诱饵网关与投毒诱饵捕获 Agent 自带模型配置/API key 指纹,`GET /api/ai-agents` 与对应 GUI/Web 页只展示前缀与 sha256,`GET /api/ai-agents/{id}/key` 按需取明文并写审计
 - **价值指标**:24h/7d 建议数、采纳率、误报率、自动封禁数(GUI + `/api/status`)
 - **完整性**:事件哈希链 + `verify-log` 离线校验 + 结构化模糊测试护栏
 - **事件外发**:syslog(RFC 5424 UDP/TCP)+ webhook 告警(severity 口径统一),best-effort 不阻塞引擎
@@ -223,7 +244,7 @@ aisafeguard fed audit <out.json>                   # 审计导出
 
 ## 路线图
 
-0.3 / 0.4 全部完成(检测平台 + AI 深度介入 + 事件外发 + 组织协同 mTLS + XDP;工程与安全收口)。**0.5 = NGFW 感知层(已完成)**:0.5.0 L7 复用(HttpHint/JA3/JA4)+ Suricata/ET 风格规则子集引擎 + Windows 能力对等(纯用户态,零 eBPF 依赖);0.5.1 Linux eBPF 流表 + XDP map 联动(Batch G);0.5.2 stretch 收官(AF_XDP 设计 / WFP callout POC 计划 / eBPF-for-windows 实验轨 / JA4 差异表)。**0.5.4-0.5.6 = 单机地基版(已完成,见上文「单机地基能力」)**;0.6 = 多机协同完全体。**0.7-0.8 = 攻击面深捕与自审闭环(已完成)**:粘性缓冲区规则语义、MCP 蜜罐深化、AI 协议模板、检测漏斗收口、累进阶梯、全链安全审计加固、IPv6 三连(F806/F807/F808)、三通道部署架构。总览:[docs/ROADMAP.md](docs/ROADMAP.md)。
+0.3 / 0.4 全部完成(检测平台 + AI 深度介入 + 事件外发 + 组织协同 mTLS + XDP;工程与安全收口)。**0.5 = NGFW 感知层(已完成)**:0.5.0 L7 复用(HttpHint/JA3/JA4)+ Suricata/ET 风格规则子集引擎 + Windows 能力对等(纯用户态,零 eBPF 依赖);0.5.1 Linux eBPF 流表 + XDP map 联动(Batch G);0.5.2 stretch 收官(AF_XDP 设计 / WFP callout POC 计划 / eBPF-for-windows 实验轨 / JA4 差异表)。**0.5.4-0.5.6 = 单机地基版(已完成,见上文「单机地基能力」)**;0.6 = 多机协同完全体。**0.7-0.8 = 攻击面深捕与自审闭环(已完成)**:粘性缓冲区规则语义、MCP 蜜罐深化、AI 协议模板、检测漏斗收口、累进阶梯、全链安全审计加固、IPv6 三连(F806/F807/F808)、三通道部署架构。**0.9.0-0.9.7 = 发布签名链 / Linux musl 静态构建 / AI Agent 攻击面捕获 / 自审评审闭环(已完成)**。总览:[docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## 安全披露
 
