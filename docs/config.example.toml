@@ -429,6 +429,9 @@ auto_apply_intel_min_hits = 1      # Channel 3: min honeypot observations for in
 # Auto-analysis interval (s), 30-86400. Hot-reload.
 # 自动分析间隔（秒），30-86400。热更。
 analyze_interval_secs = 900
+# System self-review interval (s), 300-86400 (default 3600 = hourly). Hot-reload.
+# 系统自审（评审页改进建议）间隔（秒），300-86400（默认 3600 = 每小时）。热更。
+review_interval_secs = 3600
 # Max chars of payload uploaded to the LLM per item (40-2000). Hot-reload.
 # 单条 payload 上送给 LLM 的最大字符数（40-2000，控制上送量）。热更。
 max_snippet_chars = 200

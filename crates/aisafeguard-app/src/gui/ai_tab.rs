@@ -297,10 +297,13 @@ impl AisafeApp {
             if let Some(ai) = &ai {
                 ui.label(
                     RichText::new(format!(
-                        "{}{} {}",
+                        "{}{} {} · {} {} {}",
                         t("自动分析间隔", "Auto-analysis every"),
                         ai.analyze_interval_secs,
-                        t("秒", "s")
+                        t("秒", "s"),
+                        t("自审间隔", "self-review every"),
+                        ai.review_interval_secs,
+                        t("秒", "s"),
                     ))
                     .size(type_scale::CAPTION)
                     .color(text_dim()),

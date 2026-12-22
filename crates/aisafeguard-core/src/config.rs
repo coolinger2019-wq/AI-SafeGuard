@@ -401,6 +401,9 @@ pub struct AiConfig {
     /// auto_apply 生效的最低严重度：low | medium | high | critical
     pub auto_apply_min_severity: String,
     pub analyze_interval_secs: u64,
+    /// 系统自审（评审页改进建议）间隔（秒）：默认 3600（1 小时），clamp 300-86400。
+    /// 热更；读取时为每轮重读配置。此前固定 86400（每天一次），无法调。
+    pub review_interval_secs: u64,
     /// 上送给 LLM 的单条 payload 最大字符数。
     pub max_snippet_chars: usize,
     /// 误报抑制期（秒，0.5.5 F8 可配置，默认 14 天，建议 7～14 天）：用户标记过
@@ -457,6 +460,7 @@ impl Default for AiConfig {
             auto_apply_min_honey_payload: 3,
             output_language: "zh".into(),
             analyze_interval_secs: 900,
+            review_interval_secs: 3600,
             max_snippet_chars: 200,
             trial_ttl_secs: 900,
             promote_ttl_secs: 2_592_000,
@@ -1204,6 +1208,7 @@ mod tests {
         hot.exposure.auto_scan_secs = 300;
         hot.ai.auto_apply = true;
         hot.ai.analyze_interval_secs = 60;
+        hot.ai.review_interval_secs = 300;
         hot.intel.interval_secs = 3600;
         assert!(
             AppConfig::restart_required(&base, &hot).is_empty(),
@@ -1460,6 +1465,11 @@ auto_block = true
             AiAgentConfig::default(),
             "示例里的 [honeypot.ai_agent] 必须与 AiAgentConfig::default() 逐字段一致\
              （新能力默认关、max_body_kb=16）"
+        );
+        assert_eq!(
+            example.ai.review_interval_secs,
+            AiConfig::default().review_interval_secs,
+            "示例里的 [ai].review_interval_secs 必须与默认值一致"
         );
     }
 

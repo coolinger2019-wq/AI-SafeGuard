@@ -324,7 +324,7 @@ impl AisafeApp {
                     "该条明文未留存（头载体已脱敏或 payload 被截断）",
                     "No plaintext for this capture (header carrier masked or payload truncated)",
                 )),
-                Err(e) => self.set_toast(&format!(
+                Err(e) => self.set_toast(format!(
                     "{}: {e}",
                     t("取明文失败", "Failed to read plaintext")
                 )),

@@ -189,6 +189,7 @@ pub struct AisafeApp {
     // 设置子页（0.5.8 分页）
     settings_page: SettingsPage,
     settings_interval: String,
+    settings_review_interval: String,
     settings_port: String,
     settings_snippet: String,
     settings_key_input: String,
@@ -341,6 +342,7 @@ impl AisafeApp {
             settings_draft: None,
             settings_page: SettingsPage::default(),
             settings_interval: String::new(),
+            settings_review_interval: String::new(),
             settings_port: String::new(),
             settings_snippet: String::new(),
             settings_key_input: String::new(),

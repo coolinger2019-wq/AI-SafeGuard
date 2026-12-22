@@ -1,4 +1,4 @@
-//! F760-B 系统自审建议管道：每日把 7 天运行指标喂给 AI，产出**分类、分优先级**
+//! F760-B 系统自审建议管道：按 `[ai].review_interval_secs` 周期把 7 天运行指标喂给 AI，产出**分类、分优先级**
 //! 的实质性改进建议，写成 markdown「评审工单」到 `<data_dir>/suggestions/`。
 //!
 //! 人在文件里做决策：把条目的 `[待决策]` 改成 `[采纳：去向]` 或 `[拒绝：理由]`——
@@ -378,7 +378,7 @@ pub fn render_review(
 }
 
 /// 跑一轮自审：门控（ai.enabled + key）→ 摘要 → LLM → 校验 → 写工单。
-/// 任何失败只记日志不刷事件流（每日任务，失败明天再来）。
+/// 任何失败只记日志不刷事件流（下轮再试）。
 pub async fn run_review(
     eng: &std::sync::Arc<crate::engine::EngineHandle>,
 ) -> Result<(std::path::PathBuf, usize)> {

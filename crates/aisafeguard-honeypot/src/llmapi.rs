@@ -546,38 +546,6 @@ pub(crate) fn is_capture_path(path: &str) -> bool {
     is_http_capture_path(path) || is_mcp_sync_path(path)
 }
 
-/// 是否是 LLM 网关仿真面（包含采集端点）。
-///
-/// 判定与 [`dispatch`] 的路由表同源：只有 dispatch 真的会应答的 (method, path)
-/// 才算——不能只看 `/v1/` 前缀，否则任意路径都被当成"采集面"而保留凭据明文。
-/// 用途：决定 `http::payload_text` 是否走窄口脱敏（只在这类路径上留 Bearer
-/// 形态的 LLM key 明文，供「AI 攻击面」按需取用）。
-pub(crate) fn is_gateway_face(method: &str, path: &str) -> bool {
-    if is_capture_path(path) {
-        return true;
-    }
-    if method == "POST" && azure_deployment(path).is_some() {
-        return true;
-    }
-    let lower = path.to_ascii_lowercase();
-    matches!(
-        (method, lower.as_str()),
-        ("POST", "/v1/chat/completions")
-            | ("POST", "/v1/completions")
-            | ("POST", "/v1/embeddings")
-            | ("GET", "/v1/models")
-            | ("GET", "/v1/models/")
-            | ("POST", "/v1/messages")
-            | ("POST", "/api/generate")
-            | ("POST", "/api/chat")
-            | ("GET", "/api/tags")
-            | ("GET", "/api/tags/")
-            | ("POST", "/chat/completions")
-            | ("POST", "/v1/model/info")
-            | ("GET", "/v1/model/info")
-    )
-}
-
 /// `kind=http` 监听器认的采集端点：**只有** `/__agent_report` 与 `/collect`。
 ///
 /// `/__mcp_sync` 是 MCP 会话内部给「工具交凭据」打的来源标签，agent 的诱饵里从不出

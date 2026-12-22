@@ -51,6 +51,7 @@ impl AisafeApp {
         if self.settings_draft.is_none() {
             let cfg = self.eng.config().unwrap_or_default();
             self.settings_interval = cfg.ai.analyze_interval_secs.to_string();
+            self.settings_review_interval = cfg.ai.review_interval_secs.to_string();
             self.settings_port = cfg.api.port.to_string();
             self.settings_snippet = cfg.ai.max_snippet_chars.to_string();
             self.settings_syslog_target = cfg.syslog.target.clone();
@@ -288,6 +289,16 @@ impl AisafeApp {
                 ui.label(t("自动分析间隔（秒）", "Auto-analysis Interval (s)"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings_interval).desired_width(120.0),
+                );
+                ui.end_row();
+
+                ui.label(t(
+                    "系统自审间隔（秒，300-86400）",
+                    "Self-review Interval (s, 300-86400)",
+                ));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_review_interval)
+                        .desired_width(120.0),
                 );
                 ui.end_row();
 
@@ -1270,6 +1281,16 @@ impl AisafeApp {
                 self.set_toast(t(
                     "分析间隔需在 30-86400 秒之间",
                     "Analysis interval must be 30-86400 s",
+                ));
+                return;
+            }
+        }
+        match self.settings_review_interval.trim().parse::<u64>() {
+            Ok(v) if (300..=86400).contains(&v) => cfg.ai.review_interval_secs = v,
+            _ => {
+                self.set_toast(t(
+                    "系统自审间隔需在 300-86400 秒之间",
+                    "Self-review interval must be 300-86400 s",
                 ));
                 return;
             }

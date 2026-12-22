@@ -284,6 +284,8 @@ pub struct AiStatus {
     pub auto_apply: bool,
     pub auto_apply_min_severity: String,
     pub analyze_interval_secs: u64,
+    /// 系统自审（评审页）间隔（秒），默认 3600、clamp 300-86400；热更
+    pub review_interval_secs: u64,
     /// 灰度执行：AI 建议应用的默认封禁时长（秒）
     pub trial_ttl_secs: u64,
     /// 转正时长（秒）：人工确认后的封禁时长
@@ -840,6 +842,7 @@ impl EngineHandle {
                 auto_apply: cfg.ai.auto_apply,
                 auto_apply_min_severity: cfg.ai.auto_apply_min_severity.clone(),
                 analyze_interval_secs: cfg.ai.analyze_interval_secs,
+                review_interval_secs: cfg.ai.review_interval_secs,
                 trial_ttl_secs: cfg.ai.trial_ttl_secs,
                 promote_ttl_secs: cfg.ai.promote_ttl_secs,
             },
@@ -1749,7 +1752,8 @@ impl EngineHandle {
         });
     }
 
-    /// F760-B 系统自审：每日把 7 天指标喂给 AI，改进建议写评审工单文件
+    /// F760-B 系统自审：按 `[ai].review_interval_secs` 周期（默认 3600s，clamp
+    /// 300-86400）把 7 天指标喂给 AI，改进建议写评审工单文件
     /// （<data_dir>/suggestions/YYYY-MM-DD.md）。人在文件里做 [采纳]/[拒绝] 决策——
     /// AI 只提名永不执行。随 [ai].enabled 门控，逐轮重读配置；首跑延迟 10 分钟。
     pub fn spawn_review_task(self: &Arc<Self>) {
@@ -1769,10 +1773,11 @@ impl EngineHandle {
                                 path.display()
                             ),
                         )),
-                        Err(e) => tracing::info!("系统自审跳过/失败（每日重试）: {e}"),
+                        Err(e) => tracing::info!("系统自审跳过/失败（下轮重试）: {e}"),
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(86_400)).await;
+                let interval = cfg.review_interval_secs.clamp(300, 86_400);
+                tokio::time::sleep(Duration::from_secs(interval)).await;
             }
         });
     }

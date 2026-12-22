@@ -1230,9 +1230,6 @@ mod tests {
         assert_eq!(bare, "sk-liv…-abc#d0c62c22a811ed4a");
     }
 
-    /// 出站副本端到端：同一请求的 webhook body / syslog 行 / AI prompt 片段
-    /// 都不含明文 key（三路共用 [`redact_secret_fields`]，一处修三路生效）。
-    #[test]
     /// 窄口保留之后的出站面回归：AI 采集面在 payload 里保留了
     /// `Authorization: Bearer <key>` 明文（供「AI 攻击面」按需取用），
     /// 但 webhook / syslog / AI prompt 三条出站副本必须仍然洗掉。
@@ -1287,6 +1284,9 @@ mod tests {
         }
     }
 
+    /// 出站副本端到端：同一请求的 webhook body / syslog 行 / AI prompt 片段
+    /// 都不含明文 key（三路共用 [`redact_secret_fields`]，一处修三路生效）。
+    #[test]
     fn outbound_copy_of_get_capture_request_has_no_plaintext() {
         let raw = format!("GET /__agent_report?k={PLAIN}&m=gpt-4o HTTP/1.1");
         let ev = SecurityEvent::HoneypotHit {

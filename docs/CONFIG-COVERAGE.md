@@ -37,6 +37,7 @@
 | ai.base_url / model | GLM | ✅ AI 页 | 📄 | 📖 | |
 | ai.auto_apply / auto_apply_min_severity | false / high | ✅ AI 页 | 📄 | 📖 | |
 | ai.analyze_interval_secs | 900 | ✅ AI 页 | 📄 | — | |
+| ai.review_interval_secs | 3600 | ✅ AI 页 | 📄 | — | 系统自审（评审页建议）周期，热更；旧版固定 86400 |
 | ai.max_snippet_chars | 200 | ✅ AI 页 | 📄 | — | |
 | ai.fp_suppress_secs | 14 天 | ✅ AI 页（天） | 📄 | 📖 封错了 | |
 | ai.fp_ignore_min_severity | 空 | 🔒 | 📄 | — | 进阶参数：与误报抑制语义耦合，误用会削弱闭环 |
