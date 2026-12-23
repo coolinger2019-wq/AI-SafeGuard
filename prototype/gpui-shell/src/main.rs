@@ -10,9 +10,17 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use gpui_kit::*;
+
+/// 界面缩放百分比（80–150，参考 Argus 的界面缩放范围）。
+static UI_ZOOM: AtomicU32 = AtomicU32::new(100);
+
+fn z(base: f32) -> Pixels {
+    gpui_kit::px(base * UI_ZOOM.load(Ordering::Relaxed) as f32 / 100.0)
+}
 
 const LOCAL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_MANIFEST_URL: &str = "https://github.com/coolinger2019-wq/AI-SafeGuard/releases/latest/download/aisafeguard-update.json";
@@ -78,7 +86,7 @@ impl GitHubProxy {
     }
 }
 
-/// 本机运行状态（只读取 /api/status 的展示字段）。
+/// 本机运行状态（只读取 /api/status、/api/stats、/api/events 的展示字段）。
 #[derive(Default)]
 struct DashboardData {
     version: String,
@@ -92,6 +100,19 @@ struct DashboardData {
     pending_proposals: i64,
     hits_24h: i64,
     attackers_24h: i64,
+    /// 24h 攻击源 Top 10（/api/stats.top_ips）。
+    top_ips: Vec<(String, i64)>,
+    /// 最新事件（/api/events?limit=20）。
+    events: Vec<EventView>,
+}
+
+#[derive(Clone)]
+struct EventView {
+    ts: i64,
+    kind: String,
+    listener: String,
+    remote_ip: String,
+    summary: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,6 +155,8 @@ struct PrototypeApp {
     dashboard: Option<DashboardData>,
     dashboard_loading: bool,
     dashboard_error: Option<String>,
+    /// 界面缩放百分比（80–150，全局原子值用于所有尺寸）。
+    zoom: u32,
 }
 
 impl PrototypeApp {
@@ -149,11 +172,34 @@ impl PrototypeApp {
             dashboard: None,
             dashboard_loading: false,
             dashboard_error: None,
+            zoom: 100,
         };
+        UI_ZOOM.store(100, Ordering::Relaxed);
         // 只查询版本号，不下载/安装；后续接入正式更新动作。
         app.refresh_latest_version(cx);
         app.refresh_dashboard(cx);
         app
+    }
+
+    fn set_zoom(&mut self, next: u32, cx: &mut Context<Self>) {
+        let next = next.clamp(80, 150);
+        if self.zoom != next {
+            self.zoom = next;
+            UI_ZOOM.store(next, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    fn schedule_dashboard_poll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.page, Page::Dashboard | Page::Events) && !this.dashboard_loading {
+                    this.refresh_dashboard(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_dashboard(&mut self, cx: &mut Context<Self>) {
@@ -180,6 +226,7 @@ impl PrototypeApp {
                     }
                 }
                 cx.notify();
+                this.schedule_dashboard_poll(cx);
             });
         })
         .detach();
@@ -249,32 +296,32 @@ impl PrototypeApp {
         div()
             .flex()
             .flex_col()
-            .w(px(220.))
+            .w(z(220.))
             .h_full()
             .flex_shrink_0()
             .bg(rgb(0x121419))
             .border_1()
             .border_color(rgb(0x242832))
-            .px(px(14.))
-            .py(px(20.))
-            .gap(px(6.))
+            .px(z(14.))
+            .py(z(20.))
+            .gap(z(6.))
             // 品牌区：安全中心左侧不再放版本号
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .px(px(8.))
-                    .pb(px(14.))
-                    .gap(px(2.))
+                    .px(z(8.))
+                    .pb(z(14.))
+                    .gap(z(2.))
                     .child(
                         div()
-                            .text_size(px(20.))
+                            .text_size(z(20.))
                             .text_color(rgb(0xf3f4f6))
                             .child("AI-SafeGuard"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(z(12.))
                             .text_color(rgb(0x8b93a1))
                             .child("安全中心"),
                     ),
@@ -287,10 +334,10 @@ impl PrototypeApp {
                     .flex()
                     .items_center()
                     .w_full()
-                    .h(px(30.))
-                    .px(px(12.))
-                    .mt(px(2.))
-                    .rounded(px(8.))
+                    .h(z(30.))
+                    .px(z(12.))
+                    .mt(z(2.))
+                    .rounded(z(8.))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0x1f2430)))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -300,17 +347,67 @@ impl PrototypeApp {
                     }))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(z(12.))
                             .text_color(rgb(0x6b7280))
                             .child(format!("v{LOCAL_VERSION}")),
                     ),
             )
             .child(div().flex_1())
+            // 界面缩放（参考 Argus：80–150%，步进 10%）
             .child(
                 div()
-                    .px(px(10.))
-                    .py(px(10.))
-                    .text_size(px(11.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .px(z(6.))
+                    .py(z(4.))
+                    .child(
+                        div()
+                            .id("zoom-out")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(z(28.))
+                            .h(z(26.))
+                            .rounded(z(6.))
+                            .bg(rgb(0x20242d))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x2a3140)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_zoom(this.zoom.saturating_sub(10), cx);
+                            }))
+                            .child(div().text_size(z(14.)).text_color(rgb(0xbfdbfe)).child("−")),
+                    )
+                    .child(
+                        div()
+                            .text_size(z(11.))
+                            .text_color(rgb(0x8b93a1))
+                            .child(format!("{}%", self.zoom)),
+                    )
+                    .child(
+                        div()
+                            .id("zoom-in")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(z(28.))
+                            .h(z(26.))
+                            .rounded(z(6.))
+                            .bg(rgb(0x20242d))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x2a3140)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_zoom((this.zoom + 10).min(150), cx);
+                            }))
+                            .child(div().text_size(z(14.)).text_color(rgb(0xbfdbfe)).child("+")),
+                    ),
+            )
+            .child(
+                div()
+                    .px(z(10.))
+                    .py(z(6.))
+                    .text_size(z(11.))
                     .text_color(rgb(0x6b7280))
                     .child("GPUI Kit 独立原型"),
             )
@@ -323,22 +420,22 @@ impl PrototypeApp {
             .flex()
             .items_center()
             .w_full()
-            .h(px(36.))
-            .px(px(12.))
-            .rounded(px(8.))
+            .h(z(36.))
+            .px(z(12.))
+            .rounded(z(8.))
             .bg(if active { rgb(0x242a36) } else { rgb(0x121419) })
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x1c212c)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
-                if page == Page::Dashboard {
+                if matches!(page, Page::Dashboard | Page::Events) {
                     this.refresh_dashboard(cx);
                 }
                 cx.notify();
             }))
             .child(
                 div()
-                    .text_size(px(14.))
+                    .text_size(z(14.))
                     .text_color(if active { rgb(0xf9fafb) } else { rgb(0x9aa3b2) })
                     .child(label),
             )
@@ -357,9 +454,9 @@ impl PrototypeApp {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(32.))
-            .px(px(14.))
-            .rounded(px(8.))
+            .h(z(32.))
+            .px(z(14.))
+            .rounded(z(8.))
             .bg(if active { rgb(0x2563eb) } else { rgb(0x171a21) })
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x2a3140)))
@@ -369,7 +466,7 @@ impl PrototypeApp {
             }))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(z(13.))
                     .text_color(if active { rgb(0xffffff) } else { rgb(0x9aa3b2) })
                     .child(label),
             )
@@ -383,9 +480,9 @@ impl PrototypeApp {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(6.))
+            .h(z(28.))
+            .px(z(10.))
+            .rounded(z(6.))
             .bg(if active { rgb(0x1d4ed8) } else { rgb(0x20242d) })
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x2a3140)))
@@ -403,7 +500,7 @@ impl PrototypeApp {
             }))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(z(12.))
                     .text_color(if active { rgb(0xffffff) } else { rgb(0x9aa3b2) })
                     .child(route.label()),
             )
@@ -420,9 +517,9 @@ impl PrototypeApp {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(6.))
+            .h(z(28.))
+            .px(z(10.))
+            .rounded(z(6.))
             .bg(if active { rgb(0x1d4ed8) } else { rgb(0x20242d) })
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x2a3140)))
@@ -440,7 +537,7 @@ impl PrototypeApp {
             }))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(z(12.))
                     .text_color(if active { rgb(0xffffff) } else { rgb(0x9aa3b2) })
                     .child(proxy.label()),
             )
@@ -466,21 +563,21 @@ impl PrototypeApp {
             _ => div()
                 .flex()
                 .flex_col()
-                .p(px(24.))
-                .rounded(px(12.))
+                .p(z(24.))
+                .rounded(z(12.))
                 .bg(rgb(0x171a21))
                 .border_1()
                 .border_color(rgb(0x2a2f3a))
-                .gap(px(8.))
+                .gap(z(8.))
                 .child(
                     div()
-                        .text_size(px(16.))
+                        .text_size(z(16.))
                         .text_color(rgb(0xf3f4f6))
                         .child("设置页占位"),
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(z(13.))
                         .text_color(rgb(0x9aa3b2))
                         .child("GPUI Kit 独立原型：本阶段只实现窗口外壳与 设置 → 关于。"),
                 )
@@ -491,14 +588,14 @@ impl PrototypeApp {
             .flex()
             .flex_col()
             .flex_1()
-            .gap(px(18.))
+            .gap(z(18.))
             .child(
                 div()
-                    .text_size(px(24.))
+                    .text_size(z(24.))
                     .text_color(rgb(0xf3f4f6))
                     .child("设置"),
             )
-            .child(div().flex().flex_wrap().gap(px(8.)).children(tab_items))
+            .child(div().flex().flex_wrap().gap(z(8.)).children(tab_items))
             .child(body)
             .into_any_element()
     }
@@ -532,9 +629,9 @@ impl PrototypeApp {
         div()
             .flex()
             .flex_col()
-            .p(px(24.))
-            .gap(px(18.))
-            .rounded(px(12.))
+            .p(z(24.))
+            .gap(z(18.))
+            .rounded(z(12.))
             .bg(rgb(0x171a21))
             .border_1()
             .border_color(rgb(0x2a2f3a))
@@ -542,21 +639,21 @@ impl PrototypeApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(z(4.))
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(z(18.))
                             .text_color(rgb(0xf3f4f6))
                             .child("AI-SafeGuard 安全中心"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(z(12.))
                             .text_color(rgb(0x8b93a1))
                             .child("GPUI Kit 独立原型 · Windows"),
                     ),
             )
-            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2f3a)))
+            .child(div().h(z(1.)).w_full().bg(rgb(0x2a2f3a)))
             .child(
                 div()
                     .flex()
@@ -564,13 +661,13 @@ impl PrototypeApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(z(14.))
                             .text_color(rgb(0x9aa3b2))
                             .child("本机"),
                     )
                     .child(
                         div()
-                            .text_size(px(16.))
+                            .text_size(z(16.))
                             .text_color(rgb(0xf3f4f6))
                             .child(format!("v{LOCAL_VERSION}")),
                     ),
@@ -582,32 +679,32 @@ impl PrototypeApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(z(14.))
                             .text_color(rgb(0x9aa3b2))
                             .child("最新版"),
                     )
                     .child(
                         div()
-                            .text_size(px(16.))
+                            .text_size(z(16.))
                             .text_color(rgb(0x60a5fa))
                             .child(latest_text),
                     ),
             )
-            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2f3a)))
+            .child(div().h(z(1.)).w_full().bg(rgb(0x2a2f3a)))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.))
+                    .gap(z(14.))
                     .child(
                         div()
                             .id("update-button")
                             .flex()
                             .items_center()
                             .justify_center()
-                            .h(px(36.))
-                            .w(px(120.))
-                            .rounded(px(8.))
+                            .h(z(36.))
+                            .w(z(120.))
+                            .rounded(z(8.))
                             .bg(rgb(0x2563eb))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0x3b82f6)))
@@ -616,29 +713,29 @@ impl PrototypeApp {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(z(14.))
                                     .text_color(rgb(0xffffff))
                                     .child("更新"),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(z(12.))
                             .text_color(rgb(0x9aa3b2))
                             .child(self.status.clone()),
                     ),
             )
-            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2f3a)))
+            .child(div().h(z(1.)).w_full().bg(rgb(0x2a2f3a)))
             // 下载线路 / GitHub 加速代理（参考 Argus 的更新设置）
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(z(10.))
                     .child(
                         div()
-                            .w(px(110.))
-                            .text_size(px(13.))
+                            .w(z(110.))
+                            .text_size(z(13.))
                             .text_color(rgb(0x9aa3b2))
                             .child("下载线路"),
                     )
@@ -648,11 +745,11 @@ impl PrototypeApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(z(10.))
                     .child(
                         div()
-                            .w(px(110.))
-                            .text_size(px(13.))
+                            .w(z(110.))
+                            .text_size(z(13.))
                             .text_color(rgb(0x9aa3b2))
                             .child("GitHub 加速代理"),
                     )
@@ -660,47 +757,47 @@ impl PrototypeApp {
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(z(11.))
                     .text_color(rgb(0x6b7280))
                     .child("自动：Gitee → GitHub → 所选加速代理；代理前缀与 Argus 预置一致（https://gh-proxy.com/、gh-proxy.org/、ghfast.top/）。"),
             )
-            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2f3a)))
+            .child(div().h(z(1.)).w_full().bg(rgb(0x2a2f3a)))
             // GitHub 仓库信息
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(16.))
+                    .gap(z(16.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(3.))
+                            .gap(z(3.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(z(13.))
                                     .text_color(rgb(0x9aa3b2))
                                     .child("GitHub 仓库"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(z(13.))
                                     .text_color(rgb(0xf3f4f6))
                                     .child("coolinger2019-wq/AI-SafeGuard"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(z(11.))
                                     .text_color(rgb(0x6b7280))
                                     .child("源码、Issue、Release 发布页"),
                             ),
                     )
-                    .child(div().flex().items_center().gap(px(8.)).child(repo_button).child(releases_button)),
+                    .child(div().flex().items_center().gap(z(8.)).child(repo_button).child(releases_button)),
             )
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(z(12.))
                     .text_color(rgb(0x6b7280))
                     .child("MIT + NO CLAUDE License (MITNC-1.0) · © 2026 coolinger"),
             )
@@ -708,7 +805,7 @@ impl PrototypeApp {
     }
 
     fn dashboard_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut root = div().flex().flex_col().gap(px(18.));
+        let mut root = div().flex().flex_col().gap(z(18.));
         root = root.child(
             div()
                 .flex()
@@ -718,16 +815,16 @@ impl PrototypeApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
+                        .gap(z(4.))
                         .child(
                             div()
-                                .text_size(px(24.))
+                                .text_size(z(24.))
                                 .text_color(rgb(0xf3f4f6))
                                 .child("仪表盘"),
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(z(12.))
                                 .text_color(rgb(0x8b93a1))
                                 .child("本机运行状态 · 读取 127.0.0.1/api/status"),
                         ),
@@ -738,9 +835,9 @@ impl PrototypeApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(32.))
-                        .px(px(14.))
-                        .rounded(px(8.))
+                        .h(z(32.))
+                        .px(z(14.))
+                        .rounded(z(8.))
                         .bg(rgb(0x20242d))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(0x2a3140)))
@@ -749,7 +846,7 @@ impl PrototypeApp {
                         }))
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(z(13.))
                                 .text_color(rgb(0xbfdbfe))
                                 .child("刷新状态"),
                         ),
@@ -758,12 +855,12 @@ impl PrototypeApp {
         if let Some(error) = &self.dashboard_error {
             root = root.child(
                 div()
-                    .p(px(16.))
-                    .rounded(px(10.))
+                    .p(z(16.))
+                    .rounded(z(10.))
                     .bg(rgb(0x2a1d1d))
                     .border_1()
                     .border_color(rgb(0x5b2a2a))
-                    .text_size(px(13.))
+                    .text_size(z(13.))
                     .text_color(rgb(0xfca5a5))
                     .child(format!("未连接本机服务：{error}")),
             );
@@ -773,22 +870,22 @@ impl PrototypeApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .w(px(170.))
-                    .p(px(16.))
-                    .rounded(px(10.))
+                    .gap(z(8.))
+                    .w(z(170.))
+                    .p(z(16.))
+                    .rounded(z(10.))
                     .bg(rgb(0x171a21))
                     .border_1()
                     .border_color(rgb(0x2a2f3a))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(z(12.))
                             .text_color(rgb(0x8b93a1))
                             .child(label),
                     )
                     .child(
                         div()
-                            .text_size(px(26.))
+                            .text_size(z(26.))
                             .text_color(rgb(0xf3f4f6))
                             .child(value),
                     )
@@ -797,7 +894,7 @@ impl PrototypeApp {
             root = root.child(
                 div()
                     .flex()
-                    .gap(px(12.))
+                    .gap(z(12.))
                     .child(stat("24h 命中", data.hits_24h.to_string()))
                     .child(stat("24h 攻击源", data.attackers_24h.to_string()))
                     .child(stat("待处理提案", data.pending_proposals.to_string()))
@@ -812,9 +909,9 @@ impl PrototypeApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    .p(px(20.))
-                    .rounded(px(12.))
+                    .gap(z(10.))
+                    .p(z(20.))
+                    .rounded(z(12.))
                     .bg(rgb(0x171a21))
                     .border_1()
                     .border_color(rgb(0x2a2f3a))
@@ -825,20 +922,20 @@ impl PrototypeApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(15.))
+                                    .text_size(z(15.))
                                     .text_color(rgb(0xf3f4f6))
                                     .child("本机服务"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(24.))
+                                    .text_size(z(24.))
                                     .text_color(rgb(0xf3f4f6))
                                     .child(format!("v{}", data.version)),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(z(13.))
                             .text_color(rgb(0x9aa3b2))
                             .child(format!(
                                 "运行 {}  ·  后端 {}  ·  {}",
@@ -850,14 +947,14 @@ impl PrototypeApp {
                     .child(
                         div()
                             .flex()
-                            .gap(px(8.))
+                            .gap(z(8.))
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
+                                    .px(z(10.))
+                                    .py(z(4.))
+                                    .rounded(z(6.))
                                     .bg(rgb(0x20242d))
-                                    .text_size(px(12.))
+                                    .text_size(z(12.))
                                     .text_color(rgb(0x86efac))
                                     .child(format!(
                                         "检测：{}",
@@ -870,11 +967,11 @@ impl PrototypeApp {
                             )
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
+                                    .px(z(10.))
+                                    .py(z(4.))
+                                    .rounded(z(6.))
                                     .bg(rgb(0x20242d))
-                                    .text_size(px(12.))
+                                    .text_size(z(12.))
                                     .text_color(rgb(0x86efac))
                                     .child(format!(
                                         "蜜罐：{}",
@@ -887,25 +984,284 @@ impl PrototypeApp {
                             )
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded(px(6.))
+                                    .px(z(10.))
+                                    .py(z(4.))
+                                    .rounded(z(6.))
                                     .bg(rgb(0x20242d))
-                                    .text_size(px(12.))
+                                    .text_size(z(12.))
                                     .text_color(rgb(0x9aa3b2))
                                     .child(format!("监听器：{}", data.listeners)),
                             ),
                     ),
             );
+            let max_hits = data
+                .top_ips
+                .iter()
+                .map(|(_, hits)| *hits)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mut source_rows: Vec<AnyElement> = Vec::new();
+            if data.top_ips.is_empty() {
+                source_rows.push(
+                    div()
+                        .text_size(z(13.))
+                        .text_color(rgb(0x8b93a1))
+                        .child("24h 内暂无攻击源命中")
+                        .into_any_element(),
+                );
+            } else {
+                for (index, (ip, hits)) in data.top_ips.iter().enumerate() {
+                    let ratio = (*hits as f32 / max_hits as f32).clamp(0.02, 1.0);
+                    source_rows.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(z(10.))
+                            .child(
+                                div()
+                                    .w(z(24.))
+                                    .text_size(z(12.))
+                                    .text_color(rgb(0x6b7280))
+                                    .child(format!("#{}", index + 1)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(z(13.))
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child(ip.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(z(140.))
+                                    .h(z(6.))
+                                    .rounded(z(3.))
+                                    .bg(rgb(0x242832))
+                                    .child(
+                                        div()
+                                            .h(z(6.))
+                                            .rounded(z(3.))
+                                            .bg(rgb(0x3b82f6))
+                                            .w(z(140. * ratio)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(z(56.))
+                                    .text_size(z(12.))
+                                    .text_color(rgb(0x9aa3b2))
+                                    .child(format!("{hits} 次")),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(z(10.))
+                    .p(z(20.))
+                    .rounded(z(12.))
+                    .bg(rgb(0x171a21))
+                    .border_1()
+                    .border_color(rgb(0x2a2f3a))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(z(15.))
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child("攻击源 Top 10（24h）"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(z(12.))
+                                    .text_color(rgb(0x8b93a1))
+                                    .child("来自 /api/stats.top_ips"),
+                            ),
+                    )
+                    .children(source_rows),
+            );
         } else if self.dashboard_loading {
             root = root.child(
                 div()
-                    .p(px(20.))
-                    .rounded(px(10.))
+                    .p(z(20.))
+                    .rounded(z(10.))
                     .bg(rgb(0x171a21))
-                    .text_size(px(13.))
+                    .text_size(z(13.))
                     .text_color(rgb(0x9aa3b2))
                     .child("正在读取本机服务状态…"),
+            );
+        }
+        root.into_any_element()
+    }
+
+    fn events_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut root = div().flex().flex_col().gap(z(18.)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(z(4.))
+                        .child(
+                            div()
+                                .text_size(z(24.))
+                                .text_color(rgb(0xf3f4f6))
+                                .child("事件"),
+                        )
+                        .child(
+                            div()
+                                .text_size(z(12.))
+                                .text_color(rgb(0x8b93a1))
+                                .child("实时事件 · 每 2 秒自动刷新（/api/events?limit=20）"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("events-refresh")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(z(32.))
+                        .px(z(14.))
+                        .rounded(z(8.))
+                        .bg(rgb(0x20242d))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x2a3140)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_dashboard(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(z(13.))
+                                .text_color(rgb(0xbfdbfe))
+                                .child("刷新事件"),
+                        ),
+                ),
+        );
+        if let Some(error) = &self.dashboard_error {
+            root = root.child(
+                div()
+                    .p(z(16.))
+                    .rounded(z(10.))
+                    .bg(rgb(0x2a1d1d))
+                    .border_1()
+                    .border_color(rgb(0x5b2a2a))
+                    .text_size(z(13.))
+                    .text_color(rgb(0xfca5a5))
+                    .child(format!("未连接本机服务：{error}")),
+            );
+        }
+        if let Some(data) = &self.dashboard {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            if data.events.is_empty() {
+                rows.push(
+                    div()
+                        .text_size(z(13.))
+                        .text_color(rgb(0x8b93a1))
+                        .child("暂无事件")
+                        .into_any_element(),
+                );
+            } else {
+                for event in &data.events {
+                    let kind_color = if event.kind.contains("detection") {
+                        rgb(0xfbbf24)
+                    } else if event.kind.contains("honeypot") {
+                        rgb(0x60a5fa)
+                    } else {
+                        rgb(0x9aa3b2)
+                    };
+                    rows.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(z(10.))
+                            .child(
+                                div()
+                                    .w(z(72.))
+                                    .text_size(z(12.))
+                                    .text_color(rgb(0x6b7280))
+                                    .child(format_relative_time(event.ts)),
+                            )
+                            .child(
+                                div()
+                                    .w(z(110.))
+                                    .text_size(z(12.))
+                                    .text_color(kind_color)
+                                    .child(event.kind.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(z(130.))
+                                    .text_size(z(12.))
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child(if event.remote_ip.is_empty() {
+                                        "-".to_string()
+                                    } else {
+                                        event.remote_ip.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w(z(100.))
+                                    .text_size(z(12.))
+                                    .text_color(rgb(0x9aa3b2))
+                                    .child(if event.listener.is_empty() {
+                                        "-".to_string()
+                                    } else {
+                                        event.listener.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(z(12.))
+                                    .text_color(rgb(0xbfdbfe))
+                                    .child(event.summary.clone()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(z(10.))
+                    .p(z(20.))
+                    .rounded(z(12.))
+                    .bg(rgb(0x171a21))
+                    .border_1()
+                    .border_color(rgb(0x2a2f3a))
+                    .child(
+                        div()
+                            .text_size(z(15.))
+                            .text_color(rgb(0xf3f4f6))
+                            .child("最新事件"),
+                    )
+                    .children(rows),
+            );
+        } else if self.dashboard_loading {
+            root = root.child(
+                div()
+                    .p(z(20.))
+                    .rounded(z(10.))
+                    .bg(rgb(0x171a21))
+                    .text_size(z(13.))
+                    .text_color(rgb(0x9aa3b2))
+                    .child("正在读取本机事件…"),
             );
         }
         root.into_any_element()
@@ -915,7 +1271,7 @@ impl PrototypeApp {
         match self.page {
             Page::Settings => self.settings_page(cx),
             Page::Dashboard => self.dashboard_page(cx),
-            Page::Events => self.placeholder_page("事件", "后续迁移：事件列表与详情。"),
+            Page::Events => self.events_page(cx),
             Page::Firewall => self.placeholder_page("防火墙", "后续迁移：规则与封禁操作。"),
             Page::Honeypot => self.placeholder_page("蜜罐", "后续迁移：监听器与捕获记录。"),
             Page::AiAgent => self.placeholder_page("AI 攻击面", "后续迁移：LLM 网关捕获面。"),
@@ -930,10 +1286,10 @@ impl PrototypeApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(z(14.))
             .child(
                 div()
-                    .text_size(px(24.))
+                    .text_size(z(24.))
                     .text_color(rgb(0xf3f4f6))
                     .child(title),
             )
@@ -941,21 +1297,21 @@ impl PrototypeApp {
                 div()
                     .flex()
                     .flex_col()
-                    .p(px(24.))
-                    .gap(px(8.))
-                    .rounded(px(12.))
+                    .p(z(24.))
+                    .gap(z(8.))
+                    .rounded(z(12.))
                     .bg(rgb(0x171a21))
                     .border_1()
                     .border_color(rgb(0x2a2f3a))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(z(14.))
                             .text_color(rgb(0x9aa3b2))
                             .child(text),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(z(12.))
                             .text_color(rgb(0x6b7280))
                             .child("GPUI Kit 独立原型 · 不影响现有 egui 主界面"),
                     ),
@@ -1106,7 +1462,22 @@ fn read_api_port(config: &Path) -> u16 {
     7420
 }
 
-/// 读取本机 AI-SafeGuard 服务的 /api/status；服务未安装/运行仅影响仪表盘展示。
+fn api_get_json(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    token: &str,
+) -> Result<serde_json::Value, String> {
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| format!("本机服务请求失败（{url}）：{e}"))?;
+    serde_json::from_reader(response).map_err(|e| format!("本机服务响应 JSON 解析失败：{e}"))
+}
+
+/// 读取本机 AI-SafeGuard 服务的 /api/status + /api/stats + /api/events；
+/// 服务未安装/运行仅影响仪表盘展示。
 fn fetch_dashboard_data() -> Result<DashboardData, String> {
     let data_dir = std::env::var_os("PROGRAMDATA")
         .map(PathBuf::from)
@@ -1122,14 +1493,10 @@ fn fetch_dashboard_data() -> Result<DashboardData, String> {
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| format!("HTTP 客户端构建失败：{e}"))?;
-    let response = client
-        .get(format!("http://127.0.0.1:{port}/api/status"))
-        .bearer_auth(token)
-        .send()
-        .and_then(|response| response.error_for_status())
-        .map_err(|e| format!("本机服务不可达（127.0.0.1:{port}）：{e}"))?;
-    let value: serde_json::Value = serde_json::from_reader(response)
-        .map_err(|e| format!("本机服务状态 JSON 解析失败：{e}"))?;
+    let base = format!("http://127.0.0.1:{port}");
+    let value = api_get_json(&client, &format!("{base}/api/status"), &token)?;
+    let stats = api_get_json(&client, &format!("{base}/api/stats"), &token)?;
+    let events = api_get_json(&client, &format!("{base}/api/events?limit=20"), &token)?;
     let string = |key: &str| {
         value
             .get(key)
@@ -1138,6 +1505,51 @@ fn fetch_dashboard_data() -> Result<DashboardData, String> {
             .to_string()
     };
     let number = |key: &str| value.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+    let top_ips = stats
+        .get("top_ips")
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .take(10)
+                .filter_map(|row| {
+                    let ip = row.get("ip")?.as_str()?.to_string();
+                    let hits = row.get("hits")?.as_i64()?;
+                    Some((ip, hits))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let events = events
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .take(20)
+                .map(|row| EventView {
+                    ts: row.get("ts").and_then(|v| v.as_i64()).unwrap_or(0),
+                    kind: row
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    listener: row
+                        .get("listener")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    remote_ip: row
+                        .get("remote_ip")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    summary: row
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     Ok(DashboardData {
         version: string("version"),
         uptime_secs: number("uptime_secs").max(0) as u64,
@@ -1163,7 +1575,28 @@ fn fetch_dashboard_data() -> Result<DashboardData, String> {
         pending_proposals: number("pending_proposals"),
         hits_24h: number("hits_24h"),
         attackers_24h: number("attackers_24h"),
+        top_ips,
+        events,
     })
+}
+
+fn format_relative_time(ts: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let delta = now.saturating_sub(ts);
+    if delta < 10 {
+        "刚刚".to_string()
+    } else if delta < 60 {
+        format!("{delta} 秒前")
+    } else if delta < 3_600 {
+        format!("{} 分钟前", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} 小时前", delta / 3_600)
+    } else {
+        format!("{} 天前", delta / 86_400)
+    }
 }
 
 fn format_uptime(seconds: u64) -> String {
@@ -1196,9 +1629,9 @@ fn link_button(
         .flex()
         .items_center()
         .justify_center()
-        .h(px(28.))
-        .px(px(12.))
-        .rounded(px(6.))
+        .h(z(28.))
+        .px(z(12.))
+        .rounded(z(6.))
         .bg(rgb(0x20242d))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x2a3140)))
@@ -1207,7 +1640,7 @@ fn link_button(
         }))
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(z(12.))
                 .text_color(rgb(0x93c5fd))
                 .child(label),
         )
@@ -1229,7 +1662,7 @@ impl Render for PrototypeApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .p(px(28.))
+                    .p(z(28.))
                     .child(self.page_content(cx)),
             )
     }
@@ -1241,7 +1674,7 @@ fn main() {
     if args.iter().any(|arg| arg == "--check-status") {
         match fetch_dashboard_data() {
             Ok(data) => println!(
-                "本机服务 v{} 运行 {} 后端 {} 权限 {} 监听器 {} 24h命中 {} 24h攻击源 {} 待处理提案 {} 规则数 {}",
+                "本机服务 v{} 运行 {} 后端 {} 权限 {} 监听器 {} 24h命中 {} 24h攻击源 {} 待处理提案 {} 规则数 {} Top10 {} 事件 {}",
                 data.version,
                 format_uptime(data.uptime_secs),
                 data.backend,
@@ -1250,7 +1683,9 @@ fn main() {
                 data.hits_24h,
                 data.attackers_24h,
                 data.pending_proposals,
-                data.rule_count
+                data.rule_count,
+                data.top_ips.len(),
+                data.events.len()
             ),
             Err(error) => {
                 eprintln!("读取本机服务状态失败：{error}");

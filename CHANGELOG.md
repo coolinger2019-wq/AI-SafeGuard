@@ -6,7 +6,7 @@
 
 ### 新增
 
-- **GPUI Kit 独立原型**：`prototype/gpui-shell`（独立 Cargo 项目，不进入 Linux/headless 主构建）；Windows 窗口外壳 + 侧栏 + `设置 → 关于`。侧栏版本号从「安全中心」左侧移到「帮助」下面，点击版本号跳转关于页；关于页仅报告 `本机` / `最新版` 版本号，按钮为 `更新`；启动时后台读取更新清单 `version`（真实查询 Gitee / GitHub），不下载/安装/自动更新。更新按钮下方加入下载线路（自动 / Gitee 镜像 / GitHub / 加速代理）与 GitHub 加速代理（gh-proxy.com / gh-proxy.org / ghfast.top）选项；关于页加入 GitHub 仓库信息与仓库 / Releases 外链。**仪表盘已迁移为真实数据**：读取 `%PROGRAMDATA%\aisafeguard\api-token` 调用本机 `/api/status`，展示 24h 命中/攻击源、待处理提案、规则数、服务版本/运行时长/后端/权限与检测/蜜罐/监听器状态。
+- **GPUI Kit 独立原型**：`prototype/gpui-shell`（独立 Cargo 项目，不进入 Linux/headless 主构建）；Windows 窗口外壳 + 侧栏 + `设置 → 关于`。侧栏版本号从「安全中心」左侧移到「帮助」下面，点击版本号跳转关于页；关于页仅报告 `本机` / `最新版` 版本号，按钮为 `更新`；启动时后台读取更新清单 `version`（真实查询 Gitee / GitHub），不下载/安装/自动更新。更新按钮下方加入下载线路（自动 / Gitee 镜像 / GitHub / 加速代理）与 GitHub 加速代理（gh-proxy.com / gh-proxy.org / ghfast.top）选项；关于页加入 GitHub 仓库信息与仓库 / Releases 外链。**仪表盘已迁移为真实数据**：读取 `%PROGRAMDATA%\aisafeguard\api-token` 调用本机 `/api/status`，展示 24h 命中/攻击源、待处理提案、规则数、服务版本/运行时长/后端/权限与检测/蜜罐/监听器状态，并展示攻击源 Top 10（`/api/stats.top_ips`）。**事件页迁移为实时事件流**：读取 `/api/events?limit=20`，显示相对时间/kind/来源 IP/监听器/摘要，停留在仪表盘或事件页时每 2 秒轮询。侧栏底部新增界面缩放 `− / % / +`（80–150%，步进 10%，参考 Argus），所有尺寸按比例实时缩放。
 
 ### 变更
 
