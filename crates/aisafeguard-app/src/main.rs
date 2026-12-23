@@ -17,7 +17,6 @@ mod review;
 #[cfg(windows)]
 mod service;
 mod stix;
-#[cfg(windows)]
 mod update;
 #[cfg(not(windows))]
 mod service {
@@ -740,7 +739,7 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("      aisafeguard canary-decode <token>                (蜜饵水印溯源)");
                 eprintln!("      aisafeguard service install|uninstall|start|stop   (需管理员)");
                 eprintln!(
-                    "      aisafeguard self-update [--check]                 (检查/一键升级，Windows)"
+                    "      aisafeguard self-update [--check]                 (检查/一键升级，Windows/Linux)"
                 );
                 eprintln!(
                     "      aisafeguard gen-signing-key                       (P0-3 生成发布签名密钥对)"
@@ -823,15 +822,7 @@ fn main() -> anyhow::Result<()> {
                 return signing::cmd_verify_manifest(Path::new(file), sig, pub_key);
             }
             "self-update" => {
-                #[cfg(windows)]
-                {
-                    return update::cmd_self_update(arg.as_deref() == Some("check"));
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = arg;
-                    anyhow::bail!("self-update 仅支持 Windows（Linux 用 install.sh / deploy.sh）");
-                }
+                return update::cmd_self_update(arg.as_deref() == Some("check"));
             }
             "service-install"
             | "service-uninstall"

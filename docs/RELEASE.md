@@ -1,9 +1,10 @@
 # 发布签发流程（P0-3）
 
-发布完整性 = SHA-256 清单 + ECDSA P-256 签名。CI 对每个发布物附带的 `.sha256`
-逐文件签出 `.sha256.sig`；客户端自更新下载 zip → 校验 `.sha256` → 对其验签：
-签名缺失（存量 release）跳过并告警；**签名不符硬失败**，中止升级——sha 清单
-与二进制同源被替换时，没有私钥伪造不出有效签名。
+发布完整性 = SHA-256 清单 + ECDSA P-256 签名。CI 除对每个发布物附带 `.sha256`
+签出 `.sha256.sig` 外，还生成并签名更新清单 `aisafeguard-update.json`（版本、tag、
+两平台产物名/sha256/size，版本绑定）。客户端自更新只接受清单签名有效且版本高于
+当前版本的发布：**缺少签名、签名不符、产物哈希/大小不符均为硬失败**，不再有
+“存量 release 跳过验签”的分支。
 
 ## 密钥体系
 
@@ -32,10 +33,8 @@
    记下输出的私钥 hex、公钥 hex、公钥指纹。
 2. GitHub 仓库 → Settings → Secrets and variables → Actions → New repository
    secret：Name 填 `AISAFEGUARD_SIGNING_KEY`，Secret 值 = 私钥 hex。
-3. 把公钥 hex 填入 `update.rs` 的 `SIGNING_PUBKEY_HEX`（当前是 64 个 `'0'` 占位，
-   占位期间自更新跳过验签并告警）并发布一个带新公钥的版本。自该版本起的客户端
-   才能自动验签后续 release；更早的客户端嵌的是占位公钥，对 `.sig` 会跳过验签
-   并告警（不影响其升级）。
+3. 把公钥 hex 填入 `update.rs` 的 `SIGNING_PUBKEY_HEX`（当前已配置真实公钥，
+   指纹见上）。客户端强制校验更新清单签名，缺签名/签名不符直接拒绝更新。
 
 ## 日常发布（CI 自动签名）
 
@@ -43,17 +42,36 @@
 git tag v0.9.0 && git push origin v0.9.0
 ```
 
-build.yml 的 release job：双平台构建 → 下载产物 → 用 build-linux 产物里的
-aisafeguard 对三个 `.sha256` 逐文件签出 `.sha256.sig` → 一并上传 Release。
-secret 未配置时 CI 打 warning 跳过签名（Release 照常发布，客户端对缺 `.sig`
-的 release 也跳过验签，不会失败）。
+build.yml 的 release job：双平台构建 → 下载产物 → 生成
+`dist/aisafeguard-update.json`（`scripts/gen-update-manifest.py`）→ 用 build-linux
+产物里的 aisafeguard 对三个 `.sha256` 与更新清单逐文件签名 → 一并上传 Release。
+`AISAFEGUARD_SIGNING_KEY` 未配置时 CI 打 warning 跳过签名；客户端自更新会拒绝
+无签名清单（手动下载/install.sh/deploy.sh 不受影响）。
 
 **Gitee 镜像（国内主源，验签同样生效）**：CI 签名完成后跑
 `bash scripts/gitee-release.sh <tag>`，脚本从 GitHub Release 下载产物
-（含 `.sha256.sig`）镜像到 Gitee Release。镜像顺序必须先 GitHub 后 Gitee：
-签名只发生在 GitHub CI，先镜像后签名会漏掉 `.sig` 资产。self-update 的
-Gitee 源与 GitHub 源走同一条验签路径，`.sig` 缺失同样只告警不阻断
-（存量 release 兼容），验签失败同样硬退。
+（含 `.sig`、`aisafeguard-update.json` 与 `aisafeguard-update.json.sig`）镜像到
+Gitee Release。镜像顺序必须先 GitHub 后 Gitee：签名只发生在 GitHub CI，先镜像后
+签名会漏掉 `.sig` 资产。客户端 Gitee/GitHub 源走同一条验签与版本比较路径。
+
+## 应用内自更新（0.9.8+）
+
+- **清单**：`aisafeguard-update.json` 必须含 `schema:1`、`version`、`tag`（`v` +
+  version）及当前平台产物（`linux.file=aisafeguard` /
+  `windows.file=aisafeguard-windows-x64.zip`），sha256 为 64 位 hex、size > 0。
+- **Windows**：GUI 启动约 60 秒后后台检查，之后每 24 小时；失败 6 小时重试；发现
+  新版本自动下载到 `%LOCALAPPDATA%\\aisafeguard\\updates` 并写 `pending.json`，
+  跨重启保留，启动与安装前重新校验签名 + 大小 + sha256。就绪后侧栏/设置页提示；
+  点击后弹出一次 UAC：停服务 → 备份 → 替换服务二进制 → 重启；启动失败自动回滚
+  旧版并重启；界面副本同步刷新后用 explorer 非提权重开。
+- **Linux**：`sudo aisafeguard self-update [--check]` 共用同一清单/缓存/验签核心；
+  默认下载并验证后，若存在 systemd `aisafeguard` 服务则停服务 → 备份 → 原子替换
+  → 重启并做 `--version` 检查，失败自动回滚；未安装 systemd 时仅替换当前二进制
+  并提示手动重启。headless 服务内不自动重启自身（避免被自身 cgroup 停止误杀）。
+- **调试**：`AISAFEGUARD_UPDATE_SOURCE=auto|gitee|github` 指定源；
+  `AISAFEGUARD_UPDATE_DIR` 指定缓存目录；`AISAFEGUARD_UPDATE_FIRST_CHECK_SECS` /
+  `AISAFEGUARD_UPDATE_INTERVAL_SECS` / `AISAFEGUARD_UPDATE_RETRY_SECS` 调整 GUI
+  后台定时（仅调试/测试用）。
 
 ## 手动验签（下载后核对，可选）
 

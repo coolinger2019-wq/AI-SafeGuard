@@ -213,29 +213,13 @@ pub struct AisafeApp {
     applied_ui: Option<(ThemeId, f32)>,
     // 服务端版本（随 cache.status 刷新；远程控制台模式下不逐帧打 HTTP）
     srv_version: String,
-    // 应用内自更新（0.8.2，仅 Windows 有升级按钮；状态机在 About 页驱动）
+    // 应用内自更新：后台检查/下载线程的共享快照（Windows GUI）
     #[cfg(windows)]
-    update_state: UpdateUi,
-}
-
-/// 应用内自更新的界面状态机：检查/下载在后台线程，结果经 channel/atomic 回来，
-/// 由每帧的 poll 落位；Ready 之后等用户点"以管理员身份升级"（UAC）。
-#[cfg(windows)]
-pub(crate) enum UpdateUi {
-    Idle,
-    Checking(std::sync::mpsc::Receiver<Result<Option<crate::update::Release>, String>>),
-    UpToDate,
-    Available(crate::update::Release),
-    Downloading {
-        rx: std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>,
-        percent: Arc<std::sync::atomic::AtomicU8>,
-        ver: String,
-    },
-    Ready {
-        workdir: std::path::PathBuf,
-        ver: String,
-    },
-    Failed(String),
+    update: Option<crate::update::UpdateHandle>,
+    #[cfg(windows)]
+    update_snapshot: crate::update::UpdateStatus,
+    #[cfg(windows)]
+    update_notified: Option<String>,
 }
 
 pub fn run(console: Arc<dyn Console>) -> anyhow::Result<()> {
@@ -292,6 +276,10 @@ impl AisafeApp {
         ui_prefs: (ThemeId, f32),
         language: String,
     ) -> Self {
+        #[cfg(windows)]
+        let update = crate::update::UpdateHandle::start();
+        #[cfg(windows)]
+        let update_snapshot = update.status();
         Self {
             eng,
             tab: Tab::Dashboard,
@@ -361,7 +349,11 @@ impl AisafeApp {
             language,
             srv_version: String::new(),
             #[cfg(windows)]
-            update_state: UpdateUi::Idle,
+            update: Some(update),
+            #[cfg(windows)]
+            update_snapshot,
+            #[cfg(windows)]
+            update_notified: None,
         }
     }
 
@@ -481,6 +473,35 @@ impl AisafeApp {
                         ));
                     }
                 });
+                // 后台更新指示：就绪/下载中一眼可见，点击直达 设置 → 关于
+                #[cfg(windows)]
+                if let Some(c) = &self.update_snapshot.cached {
+                    ui.horizontal(|ui| {
+                        ui.add_space(space::M);
+                        let label = format!("↑ 新版本 v{} 已就绪", c.version);
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new(label).size(type_scale::CAPTION).color(on_accent()),
+                            )
+                            .fill(accent())
+                            .corner_radius(CornerRadius::same(6)))
+                            .clicked()
+                        {
+                            self.tab = Tab::Settings;
+                            self.settings_page = SettingsPage::About;
+                        }
+                    });
+                } else if matches!(self.update_snapshot.phase, crate::update::UpdatePhase::Downloading) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(space::M);
+                        let pct = self.update_snapshot.progress.unwrap_or(0);
+                        ui.label(
+                            RichText::new(format!("↓ 更新下载中 {pct}%"))
+                                .size(type_scale::CAPTION)
+                                .color(accent()),
+                        );
+                    });
+                }
                 ui.add_space(space::L);
 
                 let tabs = [
@@ -598,31 +619,27 @@ impl eframe::App for AisafeApp {
                 self.live.pop_back();
             }
         }
-        // 自更新状态机推进（检查/下载线程的结果在这里落位）
+        // 自更新后台线程状态快照：就绪时提示一次（不阻塞界面）
         #[cfg(windows)]
         {
-            self.update_state = match std::mem::replace(&mut self.update_state, UpdateUi::Idle) {
-                UpdateUi::Checking(rx) => match rx.try_recv() {
-                    Ok(Ok(Some(rel))) => UpdateUi::Available(rel),
-                    Ok(Ok(None)) => UpdateUi::UpToDate,
-                    Ok(Err(e)) => UpdateUi::Failed(e),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => UpdateUi::Checking(rx),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        UpdateUi::Failed("检查线程意外退出".into())
-                    }
-                },
-                UpdateUi::Downloading { rx, percent, ver } => match rx.try_recv() {
-                    Ok(Ok(workdir)) => UpdateUi::Ready { workdir, ver },
-                    Ok(Err(e)) => UpdateUi::Failed(e),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        UpdateUi::Downloading { rx, percent, ver }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        UpdateUi::Failed("下载线程意外退出".into())
-                    }
-                },
-                other => other,
-            };
+            if let Some(h) = &self.update {
+                let st = h.status();
+                let mut toast_msg = None;
+                if matches!(st.phase, crate::update::UpdatePhase::Ready)
+                    && let Some(c) = &st.cached
+                    && self.update_notified.as_deref() != Some(c.version.as_str())
+                {
+                    self.update_notified = Some(c.version.clone());
+                    toast_msg = Some(format!(
+                        "新版本 v{} 已后台下载并验签，可在 设置 → 关于 安装",
+                        c.version
+                    ));
+                }
+                self.update_snapshot = st;
+                if let Some(msg) = toast_msg {
+                    self.set_toast(msg);
+                }
+            }
         }
         if self.cache_at.elapsed() >= Duration::from_secs(2) {
             self.refresh_cache();

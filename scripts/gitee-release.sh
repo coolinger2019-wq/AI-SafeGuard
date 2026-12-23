@@ -26,6 +26,8 @@ FILES=(
     aisafeguard-windows-x64.zip
     aisafeguard-windows-x64.zip.sha256
     aisafeguard-windows-x64.zip.sha256.sig
+    aisafeguard-update.json
+    aisafeguard-update.json.sig
 )
 # .sha256.sig = CI（build.yml release job）对 .sha256 的 ECDSA P-256 签名。
 # 必须镜像：Gitee 是 self-update 的首选源，缺 .sig 客户端会走"存量 release"

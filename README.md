@@ -189,9 +189,9 @@ enabled = true
 
 ### Service mode and updates
 
-- **Linux**: install as a systemd service via the installer; upgrade with `bash scripts/deploy.sh` (downloads, verifies, replaces, restarts, health-checks).
-- **Windows**: register with `aisafeguard.exe service install`; in-app update from **Settings → About → Update** (UAC once), or run `scripts\upgrade-windows.ps1 -Package .\aisafeguard-windows-x64.zip -BackupData` as Administrator.
-- **Release integrity**: every release ships SHA-256 files and ECDSA P-256 signatures (`.sha256.sig`); verify instructions are in [docs/RELEASE.md](docs/RELEASE.md). The release badge points to the latest GitHub release.
+- **Linux**: install as a systemd service via the installer; run `sudo aisafeguard self-update` (signed manifest → download → stop service → backup → atomic replace → restart/rollback), or use `bash scripts/deploy.sh` (downloads, verifies, replaces, restarts, health-checks).
+- **Windows**: register with `aisafeguard.exe service install`; in-app updates are checked and downloaded in the background (signed manifest + SHA-256, persistent cache), then installed from **Settings → About → Update** (UAC once, automatic rollback on failure); or run `scripts\upgrade-windows.ps1 -Package .\aisafeguard-windows-x64.zip -BackupData` as Administrator.
+- **Release integrity**: every release ships SHA-256 files and ECDSA P-256 signatures (`.sha256.sig`), plus the version-bound signed update manifest `aisafeguard-update.json`; verification and updater details are in [docs/RELEASE.md](docs/RELEASE.md). The release badge points to the latest GitHub release.
 
 ### Alerting and observability
 

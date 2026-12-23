@@ -975,7 +975,7 @@ impl AisafeApp {
         );
     }
 
-    // ---------- 更新（0.8.2，应用内自更新，仅 Windows） ----------
+    // ---------- 更新（0.9.8：签名清单 + 后台检查/下载 + 持久缓存，仅 Windows GUI） ----------
 
     #[cfg(windows)]
     fn update_section(&mut self, ui: &mut egui::Ui) {
@@ -992,161 +992,168 @@ impl AisafeApp {
         )));
         ui.add_space(space::XS);
 
-        // 服务端落后于界面（含"界面 0.8.2 / 服务 0.6.0"这种跨版本场景）：一键升级
         let svc_older = crate::update::parse_version(&self.srv_version)
             .zip(crate::update::parse_version(gui_ver))
             .is_some_and(|(s, c)| s < c);
-
-        match &self.update_state {
-            UpdateUi::Idle => {
-                ui.horizontal(|ui| {
-                    if ui.button(t("检查更新", "Check for Updates")).clicked() {
-                        self.start_update_check();
-                    }
-                    if svc_older
-                        && ui
-                            .button(t(
-                                "一键升级服务到当前版本",
-                                "Upgrade service to this version",
-                            ))
-                            .clicked()
-                    {
-                        self.start_service_upgrade();
-                    }
-                });
-                if svc_older {
-                    ui.label(
-                        RichText::new(t(
-                            "服务端版本比界面旧：旧引擎缺少新接口，建议升级服务（数据与配置不动）。",
-                            "The service is older than the UI; upgrade it (data/config untouched).",
-                        ))
-                        .size(type_scale::CAPTION)
-                        .color(warn()),
-                    );
-                }
+        let snap = self.update_snapshot.clone();
+        let busy = matches!(
+            snap.phase,
+            crate::update::UpdatePhase::Checking | crate::update::UpdatePhase::Downloading
+        );
+        let mut do_check = false;
+        let mut do_service_upgrade = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new(t("检查更新", "Check for Updates")))
+                .clicked()
+            {
+                do_check = true;
             }
-            UpdateUi::Checking(_) => {
+            if svc_older
+                && ui
+                    .button(t(
+                        "一键升级服务到当前版本",
+                        "Upgrade service to this version",
+                    ))
+                    .clicked()
+            {
+                do_service_upgrade = true;
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        if do_check && let Some(h) = &self.update {
+            h.check_now();
+            self.set_toast(t("已开始检查更新", "Checking for updates"));
+        }
+        if do_service_upgrade {
+            self.start_service_upgrade();
+        }
+        ui.add_space(space::S);
+
+        match snap.phase {
+            crate::update::UpdatePhase::Idle => {
+                ui.label(caption(t(
+                    "启动后会自动检查更新；也可点击上方按钮立即检查。",
+                    "Updates are checked automatically after startup, or click above to check now.",
+                )));
+            }
+            crate::update::UpdatePhase::Checking => {
                 ui.label(caption(t(
                     "正在检查更新（Gitee → GitHub）…",
-                    "Checking for updates…",
+                    "Checking for updates (Gitee → GitHub)…",
                 )));
             }
-            UpdateUi::UpToDate => {
-                ui.label(body_text(t("已是最新版本。", "Already up to date.")));
-                if ui.button(t("重新检查", "Re-check")).clicked() {
-                    self.start_update_check();
-                }
-            }
-            UpdateUi::Available(rel) => {
-                ui.label(body_text(t(
-                    "发现新版本，可一键升级（服务与界面一起更新，数据不动）。",
-                    "A new version is available; upgrade service and UI together.",
+            crate::update::UpdatePhase::UpToDate => {
+                ui.label(body_text(format!(
+                    "{} v{gui_ver}",
+                    t("已是最新版本", "Already up to date")
                 )));
-                ui.label(mono_text(format!("v{} → v{}", gui_ver, rel.version)));
-                ui.add_space(space::XS);
-                let rel2 = rel.clone();
-                ui.horizontal(|ui| {
-                    if ui.button(t("下载并升级", "Download && Upgrade")).clicked() {
-                        self.start_update_download(rel2);
-                    }
-                    if ui.button(t("暂不", "Later")).clicked() {
-                        self.update_state = UpdateUi::Idle;
-                    }
-                });
             }
-            UpdateUi::Downloading { percent, .. } => {
-                let p = percent.load(std::sync::atomic::Ordering::Relaxed);
+            crate::update::UpdatePhase::Downloading => {
+                let p = snap.progress.unwrap_or(0);
                 ui.add(egui::widgets::ProgressBar::new(f32::from(p) / 100.0).show_percentage());
+                let ver = snap.latest.as_deref().unwrap_or("?");
                 ui.label(caption(t(
-                    "下载中…（完成后需在 UAC 确认一次提权）",
-                    "Downloading… (one UAC prompt after download)",
+                    "后台下载并校验新版本（完成后提示一键安装，不影响当前使用）…",
+                    "Downloading and verifying the new version in the background…",
                 )));
+                ui.label(mono_text(format!("v{gui_ver} → v{ver}")));
             }
-            UpdateUi::Ready { ver, workdir } => {
-                let ver = ver.clone();
-                let workdir = workdir.clone();
-                ui.label(body_text(t(
-                    "新版已就绪。点击后弹出 UAC，确认后自动完成：停服务 → 备份 → 替换 → 重启，界面会自动重新打开。",
-                    "Ready. Confirm the UAC prompt: stop service → backup → replace → restart; the UI reopens automatically.",
-                )));
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(t(
-                            "以管理员身份升级（UAC）",
-                            "Upgrade as Administrator (UAC)",
+            crate::update::UpdatePhase::Ready => {
+                if let Some(cached) = &snap.cached {
+                    let ver = cached.version.clone();
+                    ui.label(body_text(format!(
+                        "{} v{ver}",
+                        t(
+                            "新版本已下载并通过签名校验",
+                            "Update downloaded and verified"
+                        )
+                    )));
+                    ui.label(mono_text(format!("v{gui_ver} → v{ver}")));
+                    ui.label(
+                        RichText::new(t(
+                            "已校验清单签名与 SHA-256。点击后弹出一次 UAC，自动完成：停服务 → 备份 → 替换 → 重启 → 重新打开界面；失败自动回滚旧版。",
+                            "Manifest signature and SHA-256 verified. One UAC prompt: stop service → backup → replace → restart → reopen UI; automatic rollback on failure.",
                         ))
+                        .size(type_scale::CAPTION)
+                        .color(text_dim()),
+                    );
+                    ui.add_space(space::XS);
+                    let cached2 = cached.clone();
+                    if ui
+                        .button(t("立即升级（管理员 UAC）", "Install Update (admin UAC)"))
                         .clicked()
                     {
-                        self.apply_ready_update(&workdir, &ver);
+                        self.apply_ready_update(&cached2);
                     }
-                    if ui.button(t("取消", "Cancel")).clicked() {
-                        self.update_state = UpdateUi::Idle;
-                    }
-                });
+                }
             }
-            UpdateUi::Failed(e) => {
+            crate::update::UpdatePhase::Error => {
+                let msg = snap
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| t("检查更新失败", "Update check failed").to_string());
                 ui.label(
-                    RichText::new(format!("✗ {e}"))
+                    RichText::new(format!("✗ {msg}"))
                         .color(danger())
                         .size(type_scale::CAPTION),
                 );
-                if ui.button(t("重试", "Retry")).clicked() {
-                    self.update_state = UpdateUi::Idle;
+                if ui.button(t("立即重试", "Retry now")).clicked()
+                    && let Some(h) = &self.update
+                {
+                    h.check_now();
                 }
             }
         }
-    }
-
-    #[cfg(windows)]
-    fn start_update_check(&mut self) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.update_state = UpdateUi::Checking(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::update::check_latest().map_err(|e| e.to_string()));
-        });
-    }
-
-    #[cfg(windows)]
-    fn start_update_download(&mut self, rel: crate::update::Release) {
-        let ver = rel.version.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let percent = Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let p2 = percent.clone();
-        self.update_state = UpdateUi::Downloading { rx, percent, ver };
-        std::thread::spawn(move || {
-            let workdir = crate::update::update_workdir();
-            let res = crate::update::download_and_prepare(&rel, &workdir, &|p| {
-                p2.store(p, std::sync::atomic::Ordering::Relaxed);
-            })
-            .map(|_| workdir)
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
+        ui.label(
+            RichText::new(t(
+                "自动检查：启动约 1 分钟后首次检查，之后每日一次；失败 6 小时后重试；下载缓存跨重启保留并会再次校验。",
+                "Automatic checks: about 1 minute after startup, then daily; retry after 6 hours on failure; verified downloads persist across restarts.",
+            ))
+            .size(type_scale::CAPTION)
+            .color(text_dim()),
+        );
+        if svc_older {
+            ui.label(
+                RichText::new(t(
+                    "服务端版本比界面旧：旧引擎缺少新接口，建议升级服务（数据与配置不动）。",
+                    "The service is older than the UI; upgrade it (data/config untouched).",
+                ))
+                .size(type_scale::CAPTION)
+                .color(warn()),
+            );
+        }
     }
 
     /// 服务端落后于界面：把当前界面程序复制为"新版"来源，走同一条提权替换路径（无需下载）。
     #[cfg(windows)]
     fn start_service_upgrade(&mut self) {
-        let ver = env!("CARGO_PKG_VERSION").to_string();
         let workdir = crate::update::update_workdir();
         let res = std::fs::create_dir_all(&workdir).and_then(|_| {
             let src = std::env::current_exe()?;
             std::fs::copy(src, workdir.join("aisafeguard.exe"))
         });
-        self.update_state = match res {
-            Ok(_) => UpdateUi::Ready { workdir, ver },
-            Err(e) => UpdateUi::Failed(format!("准备升级目录失败: {e}")),
-        };
+        match res {
+            Ok(_) => {
+                let new_exe = workdir.join("aisafeguard.exe");
+                match crate::update::spawn_elevated_apply(&new_exe, &workdir, true) {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => self.set_toast(format!("升级未执行：{e}")),
+                }
+            }
+            Err(e) => self.set_toast(format!("准备升级目录失败: {e}")),
+        }
     }
 
     /// Ready → UAC 拉起新版 exe 执行替换；UAC 通过后本界面退出让位（升级体重开界面）。
     #[cfg(windows)]
-    fn apply_ready_update(&mut self, workdir: &std::path::Path, ver: &str) {
-        let new_exe = workdir.join("aisafeguard.exe");
-        match crate::update::spawn_elevated_apply(&new_exe, workdir, true) {
+    fn apply_ready_update(&mut self, cached: &crate::update::CachedUpdate) {
+        match crate::update::install_cached(cached, true) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
-                self.update_state = UpdateUi::Failed(format!("升级未执行（v{ver}）：{e}"));
+                self.set_toast(format!("升级未执行（v{}）：{e}", cached.version));
             }
         }
     }

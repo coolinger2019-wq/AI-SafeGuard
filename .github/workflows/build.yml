@@ -150,11 +150,17 @@ jobs:
     needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: aisafeguard-*
           path: dist
           merge-multiple: true
+
+      # 签名更新清单：版本 + 两平台产物名/sha256/size；客户端自更新只信任
+      # `aisafeguard-update.json` + `.sig`（版本绑定，防镜像替换/降级）。
+      - name: 生成更新清单 aisafeguard-update.json
+        run: python3 scripts/gen-update-manifest.py "${GITHUB_REF_NAME#v}" "$GITHUB_REF_NAME" dist
 
       # P0-3 发布签名：用 build-linux 产物里的 aisafeguard 对每个 .sha256 逐文件
       # 签出 .sha256.sig（ECDSA P-256，ring fixed-width R||S——用自家二进制自签，
@@ -177,8 +183,9 @@ jobs:
             echo "dist/aisafeguard_xdp.o.sha256"
             echo "dist/aisafeguard-windows-x64.zip"
             echo "dist/aisafeguard-windows-x64.zip.sha256"
+            echo "dist/aisafeguard-update.json"
             if [ -n "$KEY" ]; then
-              for f in dist/aisafeguard.sha256 dist/aisafeguard_xdp.o.sha256 dist/aisafeguard-windows-x64.zip.sha256; do
+              for f in dist/aisafeguard.sha256 dist/aisafeguard_xdp.o.sha256 dist/aisafeguard-windows-x64.zip.sha256 dist/aisafeguard-update.json; do
                 ./dist/aisafeguard sign-manifest "$f" --key "$KEY" > "$f.sig"
                 # 进度消息必须走 stderr：整块重定向进 GITHUB_ENV，stdout 混入会变成
                 # RELEASE_FILES 的文件模式（v0.8.4 首发即栽在"已签名 ..."被当 unmatched）
@@ -186,7 +193,7 @@ jobs:
                 echo "$f.sig"
               done
             else
-              echo "::warning::AISAFEGUARD_SIGNING_KEY 未配置，跳过发布签名（配置见 docs/RELEASE.md）" >&2
+              echo "::warning::AISAFEGUARD_SIGNING_KEY 未配置，跳过发布签名（客户端自更新将拒绝无签名清单；配置见 docs/RELEASE.md）" >&2
             fi
             echo "EOF"
           } >> "$GITHUB_ENV"

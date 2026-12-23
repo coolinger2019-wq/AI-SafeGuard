@@ -189,9 +189,9 @@ enabled = true
 
 ### 服务模式与升级
 
-- **Linux**：安装脚本注册 systemd 服务；升级运行 `bash scripts/deploy.sh`（下载、校验、替换、重启、健康检查）。
-- **Windows**：`aisafeguard.exe service install` 注册服务；应用内 **设置 → 关于 → 更新** 一键升级（一次 UAC），或管理员运行 `scripts\upgrade-windows.ps1 -Package .\aisafeguard-windows-x64.zip -BackupData`。
-- **发布完整性**：每个发布物附 SHA-256 清单与 ECDSA P-256 签名（`.sha256.sig`）；验签流程见 [docs/RELEASE.md](docs/RELEASE.md)。顶部版本徽章指向最新 GitHub Release。
+- **Linux**：安装脚本注册 systemd 服务；可运行 `sudo aisafeguard self-update`（签名清单校验 → 下载 → 停服务 → 备份 → 原子替换 → 重启/回滚），也可继续用 `bash scripts/deploy.sh`（下载、校验、替换、重启、健康检查）。
+- **Windows**：`aisafeguard.exe service install` 注册服务；应用内 **设置 → 关于 → 更新** 后台自动检查并下载（签名清单 + SHA-256 验签、缓存跨重启），就绪后一键升级（一次 UAC，失败自动回滚），或管理员运行 `scripts\upgrade-windows.ps1 -Package .\aisafeguard-windows-x64.zip -BackupData`。
+- **发布完整性**：每个发布物附 SHA-256 清单与 ECDSA P-256 签名（`.sha256.sig`），并附版本绑定的签名更新清单 `aisafeguard-update.json`；验签与自更新流程见 [docs/RELEASE.md](docs/RELEASE.md)。顶部版本徽章指向最新 GitHub Release。
 
 ### 告警与可观测性
 

@@ -2,6 +2,24 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+> 自更新重写（参考 Argus）：签名清单 + 后台静默检查/下载 + 持久化待安装缓存；
+> Windows 保持一键 UAC 替换并新增失败回滚，Linux 增加 `self-update` CLI。
+
+### 新增
+
+- **签名更新清单**：CI 生成 `aisafeguard-update.json`（版本、tag、Linux/Windows 产物名/sha256/size）并用既有 ECDSA P-256 私钥签出 `.sig`；客户端强制验签、版本绑定、产物名/sha256/size 校验，Gitee/GitHub 镜像无法篡改或降级；`.github/workflows/build.yml`、`scripts/gen-update-manifest.py`、`scripts/gitee-release.sh`、`docs/RELEASE.md` 同步。
+- **持久化更新缓存**：下载产物先写 `.part`，校验后原子落盘并写 `pending.json`；缓存位于 `%LOCALAPPDATA%\aisafeguard\updates`（Linux 为 XDG data 目录），跨重启保留，启动/安装前重新校验，已安装版本对应缓存自动清理。
+- **Windows 后台更新**：GUI 启动约 60 秒后首次检查、之后每日一次、失败 6 小时重试；发现新版本自动后台下载并验签，就绪后侧栏显示“新版本已就绪”、设置→关于显示立即升级按钮并弹 toast；不阻塞当前使用。UAC 替换流程新增服务启动失败自动回滚旧版、界面副本刷新、失败提示。
+- **Linux `self-update`**：`sudo aisafeguard self-update [--check]` 复用同一清单/缓存/验签核心；systemd 安装时停服务→备份→原子替换→重启并校验版本，失败自动回滚；未安装 systemd 时替换当前二进制并提示手动重启。
+- **调试开关**：`AISAFEGUARD_UPDATE_SOURCE`、`AISAFEGUARD_UPDATE_DIR`、后台检查间隔环境变量（见 `docs/RELEASE.md`）。
+
+### 变更
+
+- 移除旧版“无 `.sha256`/无 `.sig` 时跳过校验”的兼容分支，以及按 release API 资产列表拼下载地址的旧更新实现；签名缺失或不符一律硬失败。
+- GUI 更新状态机由每帧 mpsc 轮询改为后台线程共享快照（`UpdateHandle`），设置→关于页展示 Idle/Checking/Downloading/Ready/Error 全状态与进度。
+
 ## [0.9.7] - 2026-12-23
 
 > 自审评审反馈与安全收口批次：系统自审间隔可配置、自动放行日限额改为实际
