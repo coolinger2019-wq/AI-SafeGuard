@@ -6,7 +6,7 @@
 
 ### 新增
 
-- **GPUI Kit 独立原型**：`prototype/gpui-shell`（独立 Cargo 项目，不进入 Linux/headless 主构建）；Windows 窗口外壳 + 侧栏 + `设置 → 关于`。侧栏版本号从「安全中心」左侧移到「帮助」下面，点击版本号跳转关于页；关于页仅报告 `本机` / `最新版` 版本号，按钮为 `更新`，原型不启动自动更新（最新版暂为内置常量）。
+- **GPUI Kit 独立原型**：`prototype/gpui-shell`（独立 Cargo 项目，不进入 Linux/headless 主构建）；Windows 窗口外壳 + 侧栏 + `设置 → 关于`。侧栏版本号从「安全中心」左侧移到「帮助」下面，点击版本号跳转关于页；关于页仅报告 `本机` / `最新版` 版本号，按钮为 `更新`；启动时后台读取更新清单 `version`（真实查询 Gitee / GitHub），不下载/安装/自动更新。更新按钮下方加入下载线路（自动 / Gitee 镜像 / GitHub / 加速代理）与 GitHub 加速代理（gh-proxy.com / gh-proxy.org / ghfast.top）选项；关于页加入 GitHub 仓库信息与仓库 / Releases 外链。
 
 ### 变更
 

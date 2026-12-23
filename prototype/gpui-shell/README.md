@@ -8,7 +8,9 @@ Windows 专用窗口外壳原型，不加入主 workspace，不影响现有 egui
 - 左侧栏：品牌「AI-SafeGuard / 安全中心」（版本号不在安全中心左边）
 - 版本号放在「帮助」下面，点击跳到 `设置 → 关于`
 - 关于页：只报告 `本机` 与 `最新版` 版本号，按钮文案为 `更新`
-- 原型不启动自动更新线程；`最新版` 暂为内置常量 `0.9.8`（后续接签名清单）
+- 原型不下载、不安装、不启动自动更新线程；启动时后台读取更新清单里的 `version` 作为 `最新版`，点击 `更新` 会重新查询（Gitee / GitHub / 加速代理）
+- 更新按钮下方提供 `下载线路`（自动 / Gitee 镜像 / GitHub / 加速代理）与 `GitHub 加速代理`（gh-proxy.com / gh-proxy.org / ghfast.top）选项，风格参考 Argus；当前选择会影响版本号查询走哪个源，不执行安装
+- 关于页加入 GitHub 仓库信息（`coolinger2019-wq/AI-SafeGuard`）及可点击的仓库 / Releases 入口
 - 其他页面为占位页，后续逐页迁移
 
 ## 构建（Windows）
@@ -19,3 +21,9 @@ cargo run --manifest-path prototype\gpui-shell\Cargo.toml
 ```
 
 首次构建需要拉取 `gpui-kit` / GPUI 依赖，耗时较长。
+
+只验证最新版本号查询（不开窗口、不下载）：
+
+```powershell
+cargo run --manifest-path prototype\gpui-shell\Cargo.toml -- --check-version
+```

@@ -4,12 +4,77 @@
 //! - 左侧不再把版本号放在「安全中心」左边；
 //! - 版本号移到「帮助」下面，点击跳到 设置 → 关于；
 //! - 关于页只报告 `本机` 与 `最新版` 版本号，按钮为「更新」；
-//! - 不执行自动检查/下载，最新版为原型阶段内置常量（后续接签名清单）。
+//! - 不执行自动下载/安装；启动时只读取更新清单里的最新版本号并展示，
+//!   「更新」按钮重新查询版本（后续阶段再接真实升级动作）。
+
+use std::io::Read;
+use std::time::Duration;
 
 use gpui_kit::*;
 
 const LOCAL_VERSION: &str = env!("CARGO_PKG_VERSION");
-const LATEST_VERSION: &str = "0.9.8";
+const GITHUB_MANIFEST_URL: &str = "https://github.com/coolinger2019-wq/AI-SafeGuard/releases/latest/download/aisafeguard-update.json";
+const GITEE_API_LATEST: &str =
+    "https://gitee.com/api/v5/repos/coolinger/ai-safe-guard/releases/latest";
+const GITEE_DOWNLOAD: &str = "https://gitee.com/coolinger/ai-safe-guard/releases/download";
+const GITHUB_REPO_URL: &str = "https://github.com/coolinger2019-wq/AI-SafeGuard";
+const GITHUB_RELEASES_URL: &str = "https://github.com/coolinger2019-wq/AI-SafeGuard/releases";
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+
+/// 下载线路（参考 Argus）：自动 = Gitee → GitHub → 加速代理。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateRoute {
+    Auto,
+    Gitee,
+    GitHub,
+    Proxy,
+}
+
+impl UpdateRoute {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Gitee => "Gitee 镜像",
+            Self::GitHub => "GitHub",
+            Self::Proxy => "加速代理",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gitee => "gitee",
+            Self::GitHub => "github",
+            Self::Proxy => "proxy",
+        }
+    }
+}
+
+/// GitHub 加速代理前缀（与 Argus 预置一致，https + 末尾斜杠）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitHubProxy {
+    GhProxyCom,
+    GhProxyOrg,
+    GhFastTop,
+}
+
+impl GitHubProxy {
+    fn label(self) -> &'static str {
+        match self {
+            Self::GhProxyCom => "gh-proxy.com",
+            Self::GhProxyOrg => "gh-proxy.org",
+            Self::GhFastTop => "ghfast.top",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::GhProxyCom => "https://gh-proxy.com/",
+            Self::GhProxyOrg => "https://gh-proxy.org/",
+            Self::GhFastTop => "https://ghfast.top/",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -38,16 +103,74 @@ enum SettingsTab {
 struct PrototypeApp {
     page: Page,
     settings_tab: SettingsTab,
+    /// 从签名更新清单读取到的最新版版本号（未获取到前为 None）。
+    latest_version: Option<String>,
+    /// 正在后台查询版本号，避免重复点击并发请求。
+    fetching: bool,
+    /// 下载线路：只影响版本号查询走哪个源（原型不实际下载安装包）。
+    route: UpdateRoute,
+    /// GitHub 加速代理选项（预置与 Argus 一致）。
+    proxy: GitHubProxy,
     status: String,
 }
 
 impl PrototypeApp {
-    fn new() -> Self {
-        Self {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let mut app = Self {
             page: Page::Dashboard,
             settings_tab: SettingsTab::About,
-            status: "原型阶段：仅展示版本信息，不执行自动更新".into(),
+            latest_version: None,
+            fetching: false,
+            route: UpdateRoute::Auto,
+            proxy: GitHubProxy::GhProxyCom,
+            status: "准备获取最新版本…".into(),
+        };
+        // 只查询版本号，不下载/安装；后续接入正式更新动作。
+        app.refresh_latest_version(cx);
+        app
+    }
+
+    fn refresh_latest_version(&mut self, cx: &mut Context<Self>) {
+        if self.fetching {
+            return;
         }
+        self.fetching = true;
+        self.status = format!(
+            "正在获取最新版本（{} / {}）…",
+            self.route.label(),
+            self.proxy.label()
+        );
+        cx.notify();
+        let route = self.route;
+        let proxy = self.proxy;
+        let task = cx
+            .background_executor()
+            .spawn(async move { fetch_latest_version(route, proxy) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.fetching = false;
+                match result {
+                    Ok(version) => {
+                        let newer = match (parse_version(&version), parse_version(LOCAL_VERSION)) {
+                            (Some(latest), Some(local)) => latest > local,
+                            _ => false,
+                        };
+                        this.status = if newer {
+                            format!("发现新版本 v{version}（原型阶段只报告版本，不自动更新）")
+                        } else {
+                            format!("当前已是最新版本 v{LOCAL_VERSION}")
+                        };
+                        this.latest_version = Some(version);
+                    }
+                    Err(error) => {
+                        this.status = format!("获取最新版失败：{error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> Div {
@@ -195,6 +318,77 @@ impl PrototypeApp {
             .into_any_element()
     }
 
+    fn route_chip(&self, route: UpdateRoute, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.route == route;
+        div()
+            .id(SharedString::from(format!("update-route-{}", route.code())))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .bg(if active { rgb(0x1d4ed8) } else { rgb(0x20242d) })
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x2a3140)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.route == route {
+                    return;
+                }
+                this.route = route;
+                if this.fetching {
+                    this.status = "已切换下载线路，请等待当前查询结束后点击「更新」".into();
+                    cx.notify();
+                } else {
+                    this.refresh_latest_version(cx);
+                }
+            }))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(if active { rgb(0xffffff) } else { rgb(0x9aa3b2) })
+                    .child(route.label()),
+            )
+            .into_any_element()
+    }
+
+    fn proxy_chip(&self, proxy: GitHubProxy, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.proxy == proxy;
+        div()
+            .id(SharedString::from(format!(
+                "github-proxy-{}",
+                proxy.label()
+            )))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .bg(if active { rgb(0x1d4ed8) } else { rgb(0x20242d) })
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x2a3140)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.proxy == proxy {
+                    return;
+                }
+                this.proxy = proxy;
+                if this.fetching {
+                    this.status = "已切换加速代理，请等待当前查询结束后点击「更新」".into();
+                    cx.notify();
+                } else {
+                    this.refresh_latest_version(cx);
+                }
+            }))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(if active { rgb(0xffffff) } else { rgb(0x9aa3b2) })
+                    .child(proxy.label()),
+            )
+            .into_any_element()
+    }
+
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let tabs = [
             (SettingsTab::Look, "外观"),
@@ -252,6 +446,31 @@ impl PrototypeApp {
     }
 
     fn about_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let latest_text = match &self.latest_version {
+            Some(version) => format!("v{version}"),
+            None if self.fetching => "获取中…".to_string(),
+            None => "未获取".to_string(),
+        };
+        let mut route_items: Vec<AnyElement> = Vec::new();
+        for route in [
+            UpdateRoute::Auto,
+            UpdateRoute::Gitee,
+            UpdateRoute::GitHub,
+            UpdateRoute::Proxy,
+        ] {
+            route_items.push(self.route_chip(route, cx));
+        }
+        let mut proxy_items: Vec<AnyElement> = Vec::new();
+        for proxy in [
+            GitHubProxy::GhProxyCom,
+            GitHubProxy::GhProxyOrg,
+            GitHubProxy::GhFastTop,
+        ] {
+            proxy_items.push(self.proxy_chip(proxy, cx));
+        }
+        let repo_button = link_button("open-github-repo", "打开仓库", GITHUB_REPO_URL, cx);
+        let releases_button =
+            link_button("open-github-releases", "Releases", GITHUB_RELEASES_URL, cx);
         div()
             .flex()
             .flex_col()
@@ -313,7 +532,7 @@ impl PrototypeApp {
                         div()
                             .text_size(px(16.))
                             .text_color(rgb(0x60a5fa))
-                            .child(format!("v{LATEST_VERSION}")),
+                            .child(latest_text),
                     ),
             )
             .child(div().h(px(1.)).w_full().bg(rgb(0x2a2f3a)))
@@ -335,8 +554,7 @@ impl PrototypeApp {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0x3b82f6)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.status = format!("当前已是最新版本 v{LATEST_VERSION}");
-                                cx.notify();
+                                this.refresh_latest_version(cx);
                             }))
                             .child(
                                 div()
@@ -351,6 +569,76 @@ impl PrototypeApp {
                             .text_color(rgb(0x9aa3b2))
                             .child(self.status.clone()),
                     ),
+            )
+            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2f3a)))
+            // 下载线路 / GitHub 加速代理（参考 Argus 的更新设置）
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .text_size(px(13.))
+                            .text_color(rgb(0x9aa3b2))
+                            .child("下载线路"),
+                    )
+                    .children(route_items),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .text_size(px(13.))
+                            .text_color(rgb(0x9aa3b2))
+                            .child("GitHub 加速代理"),
+                    )
+                    .children(proxy_items),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0x6b7280))
+                    .child("自动：Gitee → GitHub → 所选加速代理；代理前缀与 Argus 预置一致（https://gh-proxy.com/、gh-proxy.org/、ghfast.top/）。"),
+            )
+            .child(div().h(px(1.)).w_full().bg(rgb(0x2a2f3a)))
+            // GitHub 仓库信息
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(0x9aa3b2))
+                                    .child("GitHub 仓库"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child("coolinger2019-wq/AI-SafeGuard"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0x6b7280))
+                                    .child("源码、Issue、Release 发布页"),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap(px(8.)).child(repo_button).child(releases_button)),
             )
             .child(
                 div()
@@ -414,6 +702,161 @@ impl PrototypeApp {
     }
 }
 
+fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
+    let core = value.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn build_update_client(no_proxy: bool) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .user_agent(format!("aisafeguard-gpui-prototype/{LOCAL_VERSION}"))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("HTTP 客户端构建失败：{e}"))
+}
+
+fn get_update_bytes(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
+    let mut response = client
+        .get(url)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| format!("GET {url} 失败：{e}"))?;
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取 {url} 失败：{e}"))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!("{url} 响应超过上限"));
+    }
+    Ok(bytes)
+}
+
+fn manifest_version(bytes: &[u8]) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("更新清单 JSON 解析失败：{e}"))?;
+    let version = value
+        .get("version")
+        .and_then(|version| version.as_str())
+        .ok_or_else(|| "更新清单缺少 version".to_string())?;
+    if parse_version(version).is_none() {
+        return Err(format!("更新清单版本号非法：{version}"));
+    }
+    Ok(version.to_string())
+}
+
+fn fetch_github_version(client: &reqwest::blocking::Client) -> Result<String, String> {
+    manifest_version(&get_update_bytes(client, GITHUB_MANIFEST_URL)?)
+}
+
+fn fetch_github_proxy_version(
+    client: &reqwest::blocking::Client,
+    proxy: GitHubProxy,
+) -> Result<String, String> {
+    let url = format!("{}{GITHUB_MANIFEST_URL}", proxy.prefix());
+    manifest_version(&get_update_bytes(client, &url)?)
+}
+
+fn fetch_gitee_version(client: &reqwest::blocking::Client) -> Result<String, String> {
+    let api = get_update_bytes(client, GITEE_API_LATEST)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&api).map_err(|e| format!("Gitee API JSON 解析失败：{e}"))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|tag| tag.as_str())
+        .filter(|tag| {
+            !tag.is_empty()
+                && tag.len() <= 64
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+        .ok_or_else(|| "Gitee latest tag 非法".to_string())?;
+    let url = format!("{GITEE_DOWNLOAD}/{tag}/aisafeguard-update.json");
+    manifest_version(&get_update_bytes(client, &url)?)
+}
+
+/// 只读取最新版本号：按所选线路走 Gitee / GitHub / 加速代理；
+/// 原型不下载、不安装、不验签，后续接正式更新时复用 app 的签名校验实现。
+fn fetch_latest_version(route: UpdateRoute, proxy: GitHubProxy) -> Result<String, String> {
+    let single = [route];
+    let modes: &[UpdateRoute] = match route {
+        UpdateRoute::Auto => &[UpdateRoute::Gitee, UpdateRoute::GitHub, UpdateRoute::Proxy],
+        _ => &single,
+    };
+    let mut errors = Vec::new();
+    for no_proxy in [false, true] {
+        let client = match build_update_client(no_proxy) {
+            Ok(client) => client,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        for &mode in modes {
+            let (label, result) = match mode {
+                UpdateRoute::Gitee => ("Gitee", fetch_gitee_version(&client)),
+                UpdateRoute::GitHub => ("GitHub", fetch_github_version(&client)),
+                UpdateRoute::Proxy => (proxy.label(), fetch_github_proxy_version(&client, proxy)),
+                UpdateRoute::Auto => unreachable!(),
+            };
+            match result {
+                Ok(version) => return Ok(version),
+                Err(error) => errors.push(format!("{label}：{error}")),
+            }
+        }
+    }
+    Err(errors.join("；"))
+}
+
+fn open_external_url(url: &str) {
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+}
+
+fn link_button(
+    id: &'static str,
+    label: &'static str,
+    url: &'static str,
+    cx: &mut Context<PrototypeApp>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .bg(rgb(0x20242d))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x2a3140)))
+        .on_click(cx.listener(move |_this, _, _, _| {
+            open_external_url(url);
+        }))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(0x93c5fd))
+                .child(label),
+        )
+        .into_any_element()
+}
+
 impl Render for PrototypeApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -436,6 +879,43 @@ impl Render for PrototypeApp {
 }
 
 fn main() {
+    // 原型诊断入口：不打开窗口，直接验证最新版本号查询（不下载/不安装）。
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--check-version") {
+        let mut route = UpdateRoute::Auto;
+        let mut proxy = GitHubProxy::GhProxyCom;
+        for arg in &args {
+            if let Some(value) = arg.strip_prefix("--route=") {
+                route = match value {
+                    "auto" => UpdateRoute::Auto,
+                    "gitee" => UpdateRoute::Gitee,
+                    "github" => UpdateRoute::GitHub,
+                    "proxy" => UpdateRoute::Proxy,
+                    _ => route,
+                };
+            }
+            if let Some(value) = arg.strip_prefix("--proxy=") {
+                proxy = match value {
+                    "gh-proxy.com" => GitHubProxy::GhProxyCom,
+                    "gh-proxy.org" => GitHubProxy::GhProxyOrg,
+                    "ghfast.top" => GitHubProxy::GhFastTop,
+                    _ => proxy,
+                };
+            }
+        }
+        match fetch_latest_version(route, proxy) {
+            Ok(version) => println!(
+                "最新版 v{version}（线路 {} / 代理 {}）",
+                route.label(),
+                proxy.label()
+            ),
+            Err(error) => {
+                eprintln!("获取最新版失败：{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
@@ -448,7 +928,7 @@ fn main() {
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("AI-SafeGuard 安全中心 · GPUI Kit 原型");
-                cx.new(|_| PrototypeApp::new())
+                cx.new(|cx| PrototypeApp::new(cx))
             })
             .detach_and_log_err(cx);
         });
