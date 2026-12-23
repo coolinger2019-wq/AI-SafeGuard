@@ -11,6 +11,7 @@ Windows 专用窗口外壳原型，不加入主 workspace，不影响现有 egui
 - 原型不下载、不安装、不启动自动更新线程；启动时后台读取更新清单里的 `version` 作为 `最新版`，点击 `更新` 会重新查询（Gitee / GitHub / 加速代理）
 - 更新按钮下方提供 `下载线路`（自动 / Gitee 镜像 / GitHub / 加速代理）与 `GitHub 加速代理`（gh-proxy.com / gh-proxy.org / ghfast.top）选项，风格参考 Argus；当前选择会影响版本号查询走哪个源，不执行安装
 - 关于页加入 GitHub 仓库信息（`coolinger2019-wq/AI-SafeGuard`）及可点击的仓库 / Releases 入口
+- 仪表盘已迁移为真实数据：读取本机服务 `%PROGRAMDATA%\aisafeguard\api-token`，调用 `127.0.0.1/api/status` 展示 24h 命中/攻击源、待处理提案、规则数、服务版本/运行时长/后端/权限、检测/蜜罐/监听器状态；可按「刷新状态」重读
 - 其他页面为占位页，后续逐页迁移
 
 ## 构建（Windows）

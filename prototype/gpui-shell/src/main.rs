@@ -7,7 +7,9 @@
 //! - 不执行自动下载/安装；启动时只读取更新清单里的最新版本号并展示，
 //!   「更新」按钮重新查询版本（后续阶段再接真实升级动作）。
 
+use std::fs;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::*;
@@ -76,6 +78,22 @@ impl GitHubProxy {
     }
 }
 
+/// 本机运行状态（只读取 /api/status 的展示字段）。
+#[derive(Default)]
+struct DashboardData {
+    version: String,
+    uptime_secs: u64,
+    backend: String,
+    elevated: bool,
+    listeners: usize,
+    honeypot_enabled: bool,
+    detect_enabled: bool,
+    rule_count: i64,
+    pending_proposals: i64,
+    hits_24h: i64,
+    attackers_24h: i64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Dashboard,
@@ -112,6 +130,10 @@ struct PrototypeApp {
     /// GitHub 加速代理选项（预置与 Argus 一致）。
     proxy: GitHubProxy,
     status: String,
+    /// 仪表盘：本机服务 /api/status 快照。
+    dashboard: Option<DashboardData>,
+    dashboard_loading: bool,
+    dashboard_error: Option<String>,
 }
 
 impl PrototypeApp {
@@ -124,10 +146,43 @@ impl PrototypeApp {
             route: UpdateRoute::Auto,
             proxy: GitHubProxy::GhProxyCom,
             status: "准备获取最新版本…".into(),
+            dashboard: None,
+            dashboard_loading: false,
+            dashboard_error: None,
         };
         // 只查询版本号，不下载/安装；后续接入正式更新动作。
         app.refresh_latest_version(cx);
+        app.refresh_dashboard(cx);
         app
+    }
+
+    fn refresh_dashboard(&mut self, cx: &mut Context<Self>) {
+        if self.dashboard_loading {
+            return;
+        }
+        self.dashboard_loading = true;
+        self.dashboard_error = None;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { fetch_dashboard_data() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.dashboard_loading = false;
+                match result {
+                    Ok(data) => {
+                        this.dashboard = Some(data);
+                        this.dashboard_error = None;
+                    }
+                    Err(error) => {
+                        this.dashboard_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_latest_version(&mut self, cx: &mut Context<Self>) {
@@ -276,6 +331,9 @@ impl PrototypeApp {
             .hover(|s| s.bg(rgb(0x1c212c)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
+                if page == Page::Dashboard {
+                    this.refresh_dashboard(cx);
+                }
                 cx.notify();
             }))
             .child(
@@ -649,10 +707,214 @@ impl PrototypeApp {
             .into_any_element()
     }
 
+    fn dashboard_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut root = div().flex().flex_col().gap(px(18.));
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(24.))
+                                .text_color(rgb(0xf3f4f6))
+                                .child("仪表盘"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(0x8b93a1))
+                                .child("本机运行状态 · 读取 127.0.0.1/api/status"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("dashboard-refresh")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(32.))
+                        .px(px(14.))
+                        .rounded(px(8.))
+                        .bg(rgb(0x20242d))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x2a3140)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_dashboard(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(0xbfdbfe))
+                                .child("刷新状态"),
+                        ),
+                ),
+        );
+        if let Some(error) = &self.dashboard_error {
+            root = root.child(
+                div()
+                    .p(px(16.))
+                    .rounded(px(10.))
+                    .bg(rgb(0x2a1d1d))
+                    .border_1()
+                    .border_color(rgb(0x5b2a2a))
+                    .text_size(px(13.))
+                    .text_color(rgb(0xfca5a5))
+                    .child(format!("未连接本机服务：{error}")),
+            );
+        }
+        if let Some(data) = &self.dashboard {
+            let stat = |label: &'static str, value: String| -> AnyElement {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w(px(170.))
+                    .p(px(16.))
+                    .rounded(px(10.))
+                    .bg(rgb(0x171a21))
+                    .border_1()
+                    .border_color(rgb(0x2a2f3a))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(0x8b93a1))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .text_color(rgb(0xf3f4f6))
+                            .child(value),
+                    )
+                    .into_any_element()
+            };
+            root = root.child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(stat("24h 命中", data.hits_24h.to_string()))
+                    .child(stat("24h 攻击源", data.attackers_24h.to_string()))
+                    .child(stat("待处理提案", data.pending_proposals.to_string()))
+                    .child(stat("规则数", data.rule_count.to_string())),
+            );
+            let permissions = if data.elevated {
+                "管理员权限"
+            } else {
+                "普通权限"
+            };
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(20.))
+                    .rounded(px(12.))
+                    .bg(rgb(0x171a21))
+                    .border_1()
+                    .border_color(rgb(0x2a2f3a))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child("本机服务"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(24.))
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child(format!("v{}", data.version)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(0x9aa3b2))
+                            .child(format!(
+                                "运行 {}  ·  后端 {}  ·  {}",
+                                format_uptime(data.uptime_secs),
+                                data.backend,
+                                permissions
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(0x20242d))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0x86efac))
+                                    .child(format!(
+                                        "检测：{}",
+                                        if data.detect_enabled {
+                                            "已启用"
+                                        } else {
+                                            "未启用"
+                                        }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(0x20242d))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0x86efac))
+                                    .child(format!(
+                                        "蜜罐：{}",
+                                        if data.honeypot_enabled {
+                                            "已启用"
+                                        } else {
+                                            "未启用"
+                                        }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(0x20242d))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0x9aa3b2))
+                                    .child(format!("监听器：{}", data.listeners)),
+                            ),
+                    ),
+            );
+        } else if self.dashboard_loading {
+            root = root.child(
+                div()
+                    .p(px(20.))
+                    .rounded(px(10.))
+                    .bg(rgb(0x171a21))
+                    .text_size(px(13.))
+                    .text_color(rgb(0x9aa3b2))
+                    .child("正在读取本机服务状态…"),
+            );
+        }
+        root.into_any_element()
+    }
+
     fn page_content(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
             Page::Settings => self.settings_page(cx),
-            Page::Dashboard => self.placeholder_page("仪表盘", "后续迁移：主机概览与状态卡片。"),
+            Page::Dashboard => self.dashboard_page(cx),
             Page::Events => self.placeholder_page("事件", "后续迁移：事件列表与详情。"),
             Page::Firewall => self.placeholder_page("防火墙", "后续迁移：规则与封禁操作。"),
             Page::Honeypot => self.placeholder_page("蜜罐", "后续迁移：监听器与捕获记录。"),
@@ -822,6 +1084,101 @@ fn fetch_latest_version(route: UpdateRoute, proxy: GitHubProxy) -> Result<String
     Err(errors.join("；"))
 }
 
+fn read_api_port(config: &Path) -> u16 {
+    let Ok(text) = fs::read_to_string(config) else {
+        return 7420;
+    };
+    let mut in_api = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_api = line == "[api]";
+            continue;
+        }
+        if in_api
+            && let Some(value) = line.strip_prefix("port")
+            && let Some(value) = value.trim().strip_prefix('=')
+            && let Ok(port) = value.trim().parse::<u16>()
+        {
+            return port;
+        }
+    }
+    7420
+}
+
+/// 读取本机 AI-SafeGuard 服务的 /api/status；服务未安装/运行仅影响仪表盘展示。
+fn fetch_dashboard_data() -> Result<DashboardData, String> {
+    let data_dir = std::env::var_os("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("aisafeguard");
+    let token = fs::read_to_string(data_dir.join("api-token"))
+        .map_err(|e| format!("未找到本机服务 token（{}）：{e}", data_dir.display()))?
+        .trim()
+        .to_string();
+    let port = read_api_port(&data_dir.join("config.toml"));
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("HTTP 客户端构建失败：{e}"))?;
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/api/status"))
+        .bearer_auth(token)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| format!("本机服务不可达（127.0.0.1:{port}）：{e}"))?;
+    let value: serde_json::Value = serde_json::from_reader(response)
+        .map_err(|e| format!("本机服务状态 JSON 解析失败：{e}"))?;
+    let string = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let number = |key: &str| value.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+    Ok(DashboardData {
+        version: string("version"),
+        uptime_secs: number("uptime_secs").max(0) as u64,
+        backend: string("backend"),
+        elevated: value
+            .get("elevated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        listeners: value
+            .get("listeners")
+            .and_then(|v| v.as_array())
+            .map(|listeners| listeners.len())
+            .unwrap_or(0),
+        honeypot_enabled: value
+            .get("honeypot_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        detect_enabled: value
+            .get("detect_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        rule_count: number("rule_count"),
+        pending_proposals: number("pending_proposals"),
+        hits_24h: number("hits_24h"),
+        attackers_24h: number("attackers_24h"),
+    })
+}
+
+fn format_uptime(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    if days > 0 {
+        format!("{days} 天 {hours} 小时")
+    } else if hours > 0 {
+        format!("{hours} 小时 {minutes} 分")
+    } else {
+        format!("{minutes} 分钟")
+    }
+}
+
 fn open_external_url(url: &str) {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", url])
@@ -881,6 +1238,27 @@ impl Render for PrototypeApp {
 fn main() {
     // 原型诊断入口：不打开窗口，直接验证最新版本号查询（不下载/不安装）。
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--check-status") {
+        match fetch_dashboard_data() {
+            Ok(data) => println!(
+                "本机服务 v{} 运行 {} 后端 {} 权限 {} 监听器 {} 24h命中 {} 24h攻击源 {} 待处理提案 {} 规则数 {}",
+                data.version,
+                format_uptime(data.uptime_secs),
+                data.backend,
+                if data.elevated { "管理员" } else { "普通" },
+                data.listeners,
+                data.hits_24h,
+                data.attackers_24h,
+                data.pending_proposals,
+                data.rule_count
+            ),
+            Err(error) => {
+                eprintln!("读取本机服务状态失败：{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.iter().any(|arg| arg == "--check-version") {
         let mut route = UpdateRoute::Auto;
         let mut proxy = GitHubProxy::GhProxyCom;
