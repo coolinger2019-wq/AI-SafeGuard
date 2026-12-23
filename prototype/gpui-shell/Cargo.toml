@@ -1,0 +1,18 @@
+[package]
+name = "aisafeguard-gpui-prototype"
+version = "0.9.8"
+edition = "2024"
+license = "LicenseRef-MITNC-1.0"
+
+# 独立原型：不加入主 workspace，Windows 下单独构建，不影响 Linux/headless 发布。
+[workspace]
+
+[dependencies]
+gpui-kit = { version = "=1.0.0", features = ["profiler"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

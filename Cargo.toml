@@ -12,6 +12,8 @@ members = [
     "crates/aisafeguard-detect",
     "crates/aisafeguard-app",
 ]
+# GPUI Kit 独立原型：不进入 Linux/headless 主工作区构建，Windows 下单独构建。
+exclude = ["prototype/gpui-shell"]
 
 [workspace.package]
 version = "0.9.8"

@@ -453,55 +453,11 @@ impl AisafeApp {
                     ui.add_space(space::M);
                     ui.label(title("AI-SafeGuard").color(accent()));
                 });
-                // 版本徽章：随时可见、一眼区分版本（取缓存，不逐帧请求服务）
+                // 品牌副标题：版本号不再放在「安全中心」左边，统一移到帮助下面
                 ui.horizontal(|ui| {
                     ui.add_space(space::M);
-                    let srv_ver = if self.srv_version.is_empty() {
-                        "?".to_string()
-                    } else {
-                        self.srv_version.clone()
-                    };
-                    version_badge(ui, &srv_ver);
                     ui.label(caption("安全中心").color(text_dim()));
-                    // 远程控制台下客户端与服务端可能不同版本：旧服务缺少新接口
-                    // 会让新界面行为异常，明确提示升级而不是让人猜。
-                    let client_ver = env!("CARGO_PKG_VERSION");
-                    if srv_ver != "?" && srv_ver != client_ver {
-                        ui.label(caption("版本不一致").color(danger())).on_hover_text(t(
-                            "客户端与服务端版本不一致：旧服务可能缺少新接口。请升级服务（管理员：aisafeguard service stop → 替换 exe → service install → service start）。",
-                            "Client and server versions differ; the old service may lack new APIs. Upgrade it (admin: aisafeguard service stop → replace exe → service install → service start).",
-                        ));
-                    }
                 });
-                // 后台更新指示：就绪/下载中一眼可见，点击直达 设置 → 关于
-                #[cfg(windows)]
-                if let Some(c) = &self.update_snapshot.cached {
-                    ui.horizontal(|ui| {
-                        ui.add_space(space::M);
-                        let label = format!("↑ 新版本 v{} 已就绪", c.version);
-                        if ui
-                            .add(egui::Button::new(
-                                RichText::new(label).size(type_scale::CAPTION).color(on_accent()),
-                            )
-                            .fill(accent())
-                            .corner_radius(CornerRadius::same(6)))
-                            .clicked()
-                        {
-                            self.tab = Tab::Settings;
-                            self.settings_page = SettingsPage::About;
-                        }
-                    });
-                } else if matches!(self.update_snapshot.phase, crate::update::UpdatePhase::Downloading) {
-                    ui.horizontal(|ui| {
-                        ui.add_space(space::M);
-                        let pct = self.update_snapshot.progress.unwrap_or(0);
-                        ui.label(
-                            RichText::new(format!("↓ 更新下载中 {pct}%"))
-                                .size(type_scale::CAPTION)
-                                .color(accent()),
-                        );
-                    });
-                }
                 ui.add_space(space::L);
 
                 let tabs = [
@@ -553,6 +509,61 @@ impl AisafeApp {
                             }
                             self.tab = tab;
                         }
+                    });
+                }
+                // 版本号放在「帮助」下面；点击跳转到 设置 → 关于
+                ui.horizontal(|ui| {
+                    ui.add_space(space::S);
+                    let ver_btn = egui::Button::new(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .size(type_scale::CAPTION)
+                            .color(on_accent()),
+                    )
+                    .fill(accent())
+                    .corner_radius(CornerRadius::same(6));
+                    if ui
+                        .add(ver_btn)
+                        .on_hover_text(t("查看关于与更新", "About & updates"))
+                        .clicked()
+                    {
+                        self.tab = Tab::Settings;
+                        self.settings_page = SettingsPage::About;
+                    }
+                });
+                // 后台更新指示：就绪/下载中一眼可见，点击直达 设置 → 关于
+                #[cfg(windows)]
+                if let Some(c) = &self.update_snapshot.cached {
+                    ui.horizontal(|ui| {
+                        ui.add_space(space::S);
+                        let label = format!("↑ 新版本 v{} 已就绪", c.version);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .size(type_scale::CAPTION)
+                                        .color(on_accent()),
+                                )
+                                .fill(accent())
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            self.tab = Tab::Settings;
+                            self.settings_page = SettingsPage::About;
+                        }
+                    });
+                } else if matches!(
+                    self.update_snapshot.phase,
+                    crate::update::UpdatePhase::Downloading
+                ) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(space::S);
+                        let pct = self.update_snapshot.progress.unwrap_or(0);
+                        ui.label(
+                            RichText::new(format!("↓ 更新下载中 {pct}%"))
+                                .size(type_scale::CAPTION)
+                                .color(accent()),
+                        );
                     });
                 }
 
@@ -708,21 +719,6 @@ fn install_panic_log() {
         let _ = std::fs::write(dir.join("gui-panic.log"), text);
         prev(info);
     }));
-}
-
-fn version_badge(ui: &mut egui::Ui, version: &str) {
-    Frame::new()
-        .fill(accent())
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(format!("v{version}"))
-                    .size(type_scale::MICRO)
-                    .strong()
-                    .color(on_accent()),
-            );
-        });
 }
 
 /// eframe 默认字体不含 CJK，按优先级加载系统字体，不往仓库塞字体文件。

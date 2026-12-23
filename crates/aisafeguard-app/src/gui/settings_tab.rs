@@ -980,15 +980,21 @@ impl AisafeApp {
     #[cfg(windows)]
     fn update_section(&mut self, ui: &mut egui::Ui) {
         let gui_ver = env!("CARGO_PKG_VERSION");
-        let srv_disp = if self.srv_version.is_empty() {
-            "?".to_string()
-        } else {
-            self.srv_version.clone()
-        };
+        let latest_disp = self
+            .update_snapshot
+            .latest
+            .clone()
+            .or_else(|| {
+                self.update_snapshot
+                    .cached
+                    .as_ref()
+                    .map(|c| c.version.clone())
+            })
+            .unwrap_or_else(|| "?".to_string());
         ui.label(body_text(format!(
-            "{} v{gui_ver} · {} v{srv_disp}",
-            t("界面", "UI"),
-            t("服务端", "Service"),
+            "{} v{gui_ver} · {} v{latest_disp}",
+            t("本机", "Local"),
+            t("最新版", "Latest"),
         )));
         ui.add_space(space::XS);
 
@@ -1004,7 +1010,7 @@ impl AisafeApp {
         let mut do_service_upgrade = false;
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!busy, egui::Button::new(t("检查更新", "Check for Updates")))
+                .add_enabled(!busy, egui::Button::new(t("更新", "Update")))
                 .clicked()
             {
                 do_check = true;
