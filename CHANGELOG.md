@@ -2,10 +2,11 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [0.9.8] - 2026-12-23
 
 > 自更新重写（参考 Argus）：签名清单 + 后台静默检查/下载 + 持久化待安装缓存；
 > Windows 保持一键 UAC 替换并新增失败回滚，Linux 增加 `self-update` CLI。
+> 这是首个带 `aisafeguard-update.json` 签名更新清单的发布版本。
 
 ### 新增
 

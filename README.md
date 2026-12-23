@@ -20,12 +20,12 @@
 
 > **Not an LLM content moderation / guardrail product.** AI does one job here: it reads attack evidence observed by honeypots and traffic sensors and produces **strictly validated ban proposals** (manual confirmation by default). Detection and enforcement never depend on AI — with AI disabled, the fast path works exactly as before.
 
-## 0.9.7 Update · Review Loop and Security Hardening
+## 0.9.8 Update · Self-Update Rewrite
 
-- **Configurable self-review interval** — new `[ai].review_interval_secs` (default `3600` s, clamped 300–86400, hot-reload), replacing the hard-coded once-per-day review; shown in the AI settings page and AI status.
-- **Hard daily cap on auto-apply** — `ai.auto_apply_max_per_day` now counts rolling-24h `proposal_applied` events instead of live `origin=ai` rules, so short-TTL rules expiring no longer refund quota.
-- **Unified auto-ban exemption** — `[detect].exempt_ips` now applies to fast-path detections, the rule engine, and intel-driven auto-ban through one `is_exempt_ip` helper; AI auto-apply keeps its own `[ai].auto_apply_exempt_ips`.
-- **License** — switched to the **MIT + NO CLAUDE License (MITNC-1.0)**.
+- **Signed update manifest** — CI generates `aisafeguard-update.json` and signs it with ECDSA P-256 (`.sig`); clients enforce signature verification bound to version, tag, and per-platform artifact sha256/size, so Gitee/GitHub mirrors cannot tamper with or downgrade updates.
+- **Background auto-update (Windows)** — first check about 60 seconds after startup, then daily, retry after 6 hours on failure; downloads and verifies in the background with a persistent cross-restart cache; a ready notice appears in the sidebar, one-click UAC install, automatic rollback on failure.
+- **Linux `self-update`** — `sudo aisafeguard self-update [--check]` shares the same manifest/signature/cache core; with systemd it stops the service → backs up → atomically replaces → restarts, rolling back on failure.
+- **Release integrity** — removed the legacy "skip verification when signature is missing" branch; missing/invalid signatures or hash mismatches are hard failures.
 
 [Read the full changelog →](CHANGELOG.md)
 
@@ -263,6 +263,13 @@ Design and reference docs: [Architecture](docs/ARCHITECTURE.md) · [Threat model
 ## Version Updates
 
 Each release's full English/Chinese changelog lives in [CHANGELOG.md](CHANGELOG.md). Highlights by version:
+
+### v0.9.8 — 2026-12-23
+
+- Signed update manifest `aisafeguard-update.json` (version-bound + ECDSA P-256).
+- Windows background check/download/verify with cross-restart cache, ready notice, one-click UAC install, and rollback.
+- Linux `sudo aisafeguard self-update [--check]`: atomic replace, systemd restart, and rollback.
+- Removed the legacy unsigned-skip compatibility branch.
 
 ### v0.9.7 — 2026-12-23
 

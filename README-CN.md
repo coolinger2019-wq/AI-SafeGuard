@@ -20,12 +20,12 @@
 
 > **这不是 LLM 内容审核 / Guardrail 产品。** AI 在这里只做一件事：读取蜜罐与流量传感器观测到的攻击证据，产出**严格校验的封禁建议**（默认人工确认）。检测与处置不依赖 AI——关闭 AI，快路径全功能照常运行。
 
-## 0.9.7 更新 · 评审闭环与安全收口
+## 0.9.8 更新 · 自更新重写
 
-- **系统自审间隔可配置** — 新增 `[ai].review_interval_secs`（默认 `3600` 秒，clamp 300–86400，热更），替代原先写死的每日一次评审；AI 设置页与 AI 状态页同步展示。
-- **自动放行日限额改为硬计数** — `ai.auto_apply_max_per_day` 改为统计滚动 24h 内 `proposal_applied` 事件，不再按存活 `origin=ai` 规则数计算，短 TTL 规则到期不会退还额度。
-- **封禁豁免统一** — `[detect].exempt_ips` 通过统一 `is_exempt_ip` 同时约束快路径检测、规则引擎与情报自动封禁；AI 自动应用仍使用 `[ai].auto_apply_exempt_ips`。
-- **许可证** — 切换为 **MIT + NO CLAUDE License（MITNC-1.0）**。
+- **签名更新清单** — CI 生成 `aisafeguard-update.json` 并用 ECDSA P-256 签出 `.sig`；客户端强制验签并绑定版本、tag 与平台产物 sha256/size，Gitee/GitHub 镜像无法篡改或降级。
+- **后台自动更新（Windows）** — 启动约 60 秒后首查，之后每日一次、失败 6 小时重试；后台下载并验签，缓存跨重启保留；就绪后侧栏提示，一键 UAC 升级，失败自动回滚旧版。
+- **Linux `self-update`** — `sudo aisafeguard self-update [--check]` 共用同一清单/验签/缓存，systemd 安装下停服务→备份→原子替换→重启，失败自动回滚。
+- **发布完整性** — 移除“缺签名跳过验签”的旧兼容分支，签名缺失/不符/哈希不符一律硬失败。
 
 [查看完整更新日志 →](CHANGELOG.md)
 
@@ -263,6 +263,13 @@ cargo check --workspace --no-default-features   # headless 配置
 ## 版本更新
 
 每个版本的完整中英文变更记录见 [CHANGELOG.md](CHANGELOG.md)。各版本更新要点：
+
+### v0.9.8 — 2026-12-23
+
+- 签名更新清单 `aisafeguard-update.json`（版本绑定 + ECDSA P-256）。
+- Windows 后台自动检查/下载/验签与跨重启缓存，就绪提示 + 一键 UAC 升级，失败回滚。
+- Linux `sudo aisafeguard self-update [--check]`：原子替换、systemd 重启与回滚。
+- 移除无签名跳过校验的旧兼容分支。
 
 ### v0.9.7 — 2026-12-23
 

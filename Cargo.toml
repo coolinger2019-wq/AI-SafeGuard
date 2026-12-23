@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.7"
+version = "0.9.8"
 edition = "2024"
 license = "LicenseRef-MITNC-1.0"
 authors = ["coolinger (vibe coding)"]
